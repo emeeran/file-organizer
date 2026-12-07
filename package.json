@@ -1,0 +1,35 @@
+{
+  "name": "file-org",
+  "productName": "File Organizer",
+  "desktopName": "file-org",
+  "version": "0.3.2",
+  "description": "Organize files into folders by rules, metadata and content \u2014 one click, always reversible.",
+  "main": "dist/main.js",
+  "license": "MIT",
+  "private": true,
+  "author": "file-org developers",
+  "homepage": "https://github.com/file-org/file-org",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "vitest run",
+    "start": "electron .",
+    "dist": "electron-builder",
+    "ui": "node ui.mjs",
+    "tauri": "cargo tauri",
+    "start:tauri": "cargo tauri dev",
+    "dist:tauri": "cargo tauri build --bundles deb"
+  },
+  "dependencies": {
+    "mammoth": "^1.13.1",
+    "pdf-parse": "^2.4.5"
+  },
+  "devDependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "@types/node": "^24.0.0",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.0",
+    "typescript": "^5.9.0",
+    "vitest": "^5.1.2"
+  }
+}

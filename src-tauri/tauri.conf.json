@@ -1,0 +1,46 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "File Organizer",
+  "version": "0.3.2",
+  "identifier": "dev.fileorg.organizer",
+  "build": {
+    "beforeBuildCommand": "npm run ui",
+    "frontendDist": "../dist-ui"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "File Organizer",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 940,
+        "minHeight": 600,
+        "resizable": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["deb"],
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.png"],
+    "resources": {
+      "../resources/exiftool": "resources/exiftool"
+    },
+    "copyright": "MIT",
+    "category": "Utility",
+    "shortDescription": "Organize files into folders — always reversible.",
+    "longDescription": "Organize files into folders by type, extension, size, date, rules, photo metadata, audio tags, content or ebook details. Every run is previewed first and can be undone.",
+    "publisher": "file-org developers",
+    "homepage": "https://github.com/file-org/file-org",
+    "linux": {
+      "deb": {
+        "depends": ["poppler-utils"]
+      }
+    }
+  }
+}

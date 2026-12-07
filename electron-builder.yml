@@ -1,0 +1,61 @@
+appId: dev.fileorg.organizer
+productName: File Organizer
+copyright: MIT
+directories:
+  output: release
+files:
+  - dist/**/*
+  - resources/exiftool/**/*
+  - package.json
+  # Trim dependencies to what the app actually loads: pdf-parse's ESM entry,
+  # pdf.js' legacy build + worker + cmaps + standard fonts, and canvas.
+  - "!node_modules/**/*.md"
+  - "!node_modules/**/*.map"
+  - "!node_modules/**/{test,tests,__tests__}/**"
+  - "!node_modules/pdf-parse/dist/pdf-parse/cjs/**"
+  - "!node_modules/pdf-parse/dist/pdf-parse/web/**"
+  - "!node_modules/pdf-parse/dist/worker/**"
+  - "!node_modules/pdf-parse/dist/node/**"
+  - "!node_modules/pdfjs-dist/build/**"
+  - "!node_modules/pdfjs-dist/web/**"
+  - "!node_modules/pdfjs-dist/types/**"
+  - "!node_modules/pdfjs-dist/image_decoders/**"
+  - "!node_modules/pdfjs-dist/iccs/**"
+  - "!node_modules/pdfjs-dist/wasm/**"
+  - "!node_modules/pdfjs-dist/legacy/web/**"
+  - "!node_modules/pdfjs-dist/legacy/image_decoders/**"
+  - "!node_modules/pdfjs-dist/legacy/build/pdf.sandbox*"
+  - "!node_modules/pdfjs-dist/legacy/build/pdf.min.mjs"
+  - "!node_modules/pdfjs-dist/legacy/build/pdf.d.mts"
+  - "!node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs"
+asar: true
+electronLanguages: [en-US]
+
+win:
+  target: nsis
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+# code-signing: set CSC_LINK / CSC_KEY_PASSWORD envs
+
+mac:
+  target: dmg
+  category: public.app-category.utilities
+  # notarization: set APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID envs
+
+linux:
+  target: [AppImage, deb, snap]
+  category: Utility
+  syncDesktopName: true
+  maintainer: file-org developers <dev@fileorg.invalid>
+  vendor: file-org developers
+snap:
+  confinement: strict
+  plugs:
+    - home
+    - removable-media
+    - network
+    - desktop
+    - desktop-legacy
+    - x11
+    - wayland
