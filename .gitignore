@@ -7,4 +7,3 @@ dist-ui/
 src-tauri/target/
 tests/tauri-smoke/shots/
 tests/tauri-smoke/xtool
-autocraft/
