@@ -318,17 +318,24 @@ pub fn expand_template(tpl: &str, f: &FileInfo, exif: Option<&serde_json::Value>
     let taken_date = if taken.len() >= 10 { taken[0..10].replace(':', "-") } else { String::new() };
     let taken_y = taken_date.get(0..4).unwrap_or("");
     let taken_mo = taken_date.get(5..7).unwrap_or("");
+    let taken_day = taken_date.get(8..10).unwrap_or("");
     let get = |k: &str| exif.and_then(|e| e.get(k)).and_then(|v| v.as_str()).unwrap_or("");
     let artist = if get("Artist").is_empty() { "unknown-artist".to_string() } else { get("Artist").to_string() };
     let album = if get("Album").is_empty() { "unknown-album".to_string() } else { get("Album").to_string() };
-    let country = if get("__country").is_empty() { "unknown-country".to_string() } else { get("__country").to_string() };
-    let city = if get("__city").is_empty() { "unknown-city".to_string() } else { get("__city").to_string() };
+    let num = |k: &str| exif.and_then(|e| e.get(k)).and_then(|v| v.as_f64());
+    let place = match (num("GPSLatitude"), num("GPSLongitude")) {
+        (Some(lat), Some(lon)) => crate::exif::nearest_city(lat, lon),
+        _ => None,
+    };
+    let country = place.map_or("unknown-country", |(_, country)| country);
+    let city = place.map_or("unknown-city", |(city, _)| city);
     let size = if f.size < 1024 * 1024 { "small" } else if f.size < 100 * 1024 * 1024 { "medium" } else { "large" };
 
     let full_date = format!("{y}-{mo}-{day}");
     let ext = if f.ext.is_empty() { "no-ext" } else { f.ext.as_str() };
     let year = if taken_y.is_empty() { y.as_str() } else { taken_y };
     let month = if taken_mo.is_empty() { mo.as_str() } else { taken_mo };
+    let day = if taken_day.is_empty() { day.as_str() } else { taken_day };
     let date = if taken_date.is_empty() { full_date.as_str() } else { taken_date.as_str() };
     tpl.split('/')
         .map(|part| {
@@ -337,13 +344,13 @@ pub fn expand_template(tpl: &str, f: &FileInfo, exif: Option<&serde_json::Value>
             p = replace_ci(&p, "{ext}", ext);
             p = replace_ci(&p, "{year}", year);
             p = replace_ci(&p, "{month}", month);
-            p = replace_ci(&p, "{day}", &day);
+            p = replace_ci(&p, "{day}", day);
             p = replace_ci(&p, "{date}", date);
             p = replace_ci(&p, "{name}", &f.name);
             p = replace_ci(&p, "{artist}", &artist);
             p = replace_ci(&p, "{album}", &album);
-            p = replace_ci(&p, "{country}", &country);
-            p = replace_ci(&p, "{city}", &city);
+            p = replace_ci(&p, "{country}", country);
+            p = replace_ci(&p, "{city}", city);
             p = replace_ci(&p, "{size}", size);
             sanitize_segment(&p)
         })
@@ -439,6 +446,18 @@ mod tests {
         assert_eq!(expand_template("{type}/{year}/{name}", &f, None), "pdf/2021/report");
         let exif = serde_json::json!({ "Artist": "A/B", "Album": "X" });
         assert_eq!(expand_template("{artist}", &f, Some(&exif)), "A-B");
+    }
+
+    #[test]
+    fn template_dates_and_places_come_from_exif() {
+        // file modified 2021-07-04; photo taken 2019-12-31 in Paris
+        let f = fi("img", "jpg", 2048, 1_625_400_000_000.0);
+        let exif = serde_json::json!({ "DateTimeOriginal": "2019:12:31 23:59:59", "GPSLatitude": 48.86, "GPSLongitude": 2.35 });
+        assert_eq!(expand_template("{year}/{month}/{day}", &f, Some(&exif)), "2019/12/31");
+        assert_eq!(expand_template("{country}/{city}", &f, Some(&exif)), "France/Paris");
+        // no EXIF: every date part from mtime, places unknown
+        assert_eq!(expand_template("{year}/{month}/{day}", &f, None), "2021/07/04");
+        assert_eq!(expand_template("{country}/{city}", &f, None), "unknown-country/unknown-city");
     }
 
     #[test]

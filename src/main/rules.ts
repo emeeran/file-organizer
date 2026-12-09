@@ -1,4 +1,5 @@
 import type { FileInfo } from "./types";
+import { nearestCity } from "./exif";
 
 // PRD FR-5: full condition matrix. Pure functions — unit-testable without Electron.
 
@@ -203,6 +204,9 @@ export function expandTemplate(tpl: string, f: FileInfo, exif?: Record<string, u
   const takenDate = taken ? taken.slice(0, 10).replace(/:/g, "-") : "";
   const takenY = takenDate.slice(0, 4);
   const takenMo = takenDate.slice(5, 7);
+  const takenDay = takenDate.slice(8, 10);
+  const lat = exif?.["GPSLatitude"], lon = exif?.["GPSLongitude"];
+  const place = typeof lat === "number" && typeof lon === "number" ? nearestCity(lat, lon) : null;
   const seg = (s: string) => sanitizeSegment(s);
   return tpl
     .split("/")
@@ -213,13 +217,13 @@ export function expandTemplate(tpl: string, f: FileInfo, exif?: Record<string, u
           .replace(/\{ext\}/gi, f.ext || "no-ext")
           .replace(/\{year\}/gi, takenY || y)
           .replace(/\{month\}/gi, takenMo || mo)
-          .replace(/\{day\}/gi, day)
+          .replace(/\{day\}/gi, takenDay || day)
           .replace(/\{date\}/gi, takenDate || `${y}-${mo}-${day}`)
           .replace(/\{name\}/gi, f.name)
           .replace(/\{artist\}/gi, String(exif?.["Artist"] ?? "unknown-artist"))
           .replace(/\{album\}/gi, String(exif?.["Album"] ?? "unknown-album"))
-          .replace(/\{country\}/gi, String(exif?.["__country"] ?? "unknown-country"))
-          .replace(/\{city\}/gi, String(exif?.["__city"] ?? "unknown-city"))
+          .replace(/\{country\}/gi, place?.country ?? "unknown-country")
+          .replace(/\{city\}/gi, place?.city ?? "unknown-city")
           .replace(/\{size\}/gi, f.size < 1024 * 1024 ? "small" : f.size < 100 * 1024 * 1024 ? "medium" : "large")
       )
     )
