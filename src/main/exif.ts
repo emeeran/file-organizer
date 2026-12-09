@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import exifr from "exifr";
 import type { FileInfo } from "./types";
+import { sanitizeSegment } from "./paths";
 
 // Photo/video metadata is parsed natively (exifr for images, a small ISO-BMFF
 // reader for MP4/MOV); exiftool is an optional fallback for formats the native
@@ -394,11 +395,17 @@ export async function photoGroup(appRoot: string, f: FileInfo, mode: PhotoMode):
 
 export type AudioMode = "artist" | "album" | "artist-album";
 
+/** One folder name from untrusted metadata: no separators, no "..", never empty. */
+export function metaSegment(v: unknown, fallback: string): string {
+  return sanitizeSegment(String(v ?? "")) || fallback;
+}
+
 export async function audioGroup(appRoot: string, f: FileInfo, mode: AudioMode): Promise<string> {
   const ex = await readExif(appRoot, f);
   if (!ex) return "No tags";
-  const artist = String(ex.Artist ?? "").trim() || "Unknown artist";
-  const album = String(ex.Album ?? "").trim() || "Unknown album";
+  // tags come from downloaded files: "../../x" or "/etc" must stay one plain folder name
+  const artist = metaSegment(ex.Artist, "Unknown artist");
+  const album = metaSegment(ex.Album, "Unknown album");
   if (mode === "artist") return artist;
   if (mode === "album") return album;
   return `${artist}/${album}`;

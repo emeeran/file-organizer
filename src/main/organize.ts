@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { FileInfo, OrganizeResult, SameName } from "./types";
@@ -13,6 +14,7 @@ export interface OrganizeOptions {
   sameName: SameName;
   historyDir: string; // appData/<app>/history root
   onProgress?: (done: number, total: number) => void;
+  shouldStop?: () => boolean; // cancel: stop before the next file (the log stays complete)
 }
 
 // History log format (PRD FR-9.1): one line per completed op, written immediately
@@ -20,83 +22,191 @@ export interface OrganizeOptions {
 export const OP = {
   moved: "ORGANIZED",
   copied: "COPIED",
+  replaced: "REPLACED", // REPLACED - <target> -> <backup>: overwrite policy kept the old file
   failed: "FAILED",
   skipped: "SKIPPED",
   undone: "UNDONE",
 } as const;
 
-/** Folder holding a source dir's run logs: keyed by its leaf name. Listing and undo use the same rule. */
+/** Folder holding a source dir's run logs: leaf name plus a hash of the full path,
+ *  so /a/Photos and /b/Photos keep separate histories. Listing and undo use the same rule. */
 export function historyDirFor(srcDir: string, historyDir: string): string {
+  const leaf = sanitizeSegment(path.basename(srcDir)) || "disk";
+  const hash = createHash("sha256").update(path.resolve(srcDir)).digest("hex").slice(0, 10);
+  return path.join(historyDir, `${leaf}-${hash}`);
+}
+
+/** Pre-hash layout (one folder per leaf name, shared by same-named folders). Read-only now. */
+export function legacyHistoryDirFor(srcDir: string, historyDir: string): string {
   return path.join(historyDir, sanitizeSegment(path.basename(srcDir)) || "disk");
 }
 
 export function historyFileFor(srcDir: string, historyDir: string, now = new Date()): string {
-  const stamp = now.toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  const stamp = now.toISOString().replace(/[:.]/g, "-").slice(0, 23); // millisecond resolution
   return path.join(historyDirFor(srcDir, historyDir), `${stamp}.txt`);
 }
 
-/** Resolve a collision according to policy; returns target path or null (keep = skip). */
-export async function resolveCollision(dir: string, fileName: string, policy: SameName): Promise<string | null> {
-  const target = path.join(dir, fileName);
-  try {
-    await fs.access(target);
-  } catch {
-    return target; // free
-  }
-  if (policy === "overwrite") return target;
-  if (policy === "keep") return null;
-  // suffix: "name (1).ext", "name (2).ext", …
-  const ext = path.extname(fileName);
-  const base = path.basename(fileName, ext);
-  for (let i = 1; i < 10_000; i++) {
-    const candidate = path.join(dir, `${base} (${i})${ext}`);
+/** Create a run log exclusively: two runs in the same millisecond get distinct files. */
+async function createHistoryFile(srcDir: string, historyDir: string, header: string): Promise<string> {
+  const base = historyFileFor(srcDir, historyDir);
+  await fs.mkdir(path.dirname(base), { recursive: true });
+  for (let i = 0; ; i++) {
+    const file = i === 0 ? base : base.replace(/\.txt$/, `-${i}.txt`);
     try {
-      await fs.access(candidate);
-    } catch {
-      return candidate;
+      await fs.writeFile(file, header, { encoding: "utf8", flag: "wx" });
+      return file;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST" || i > 100) throw e;
     }
   }
-  return null;
 }
 
 async function exists(p: string): Promise<boolean> {
   try {
-    await fs.access(p);
+    await fs.lstat(p);
     return true;
   } catch {
     return false;
   }
 }
 
-async function moveFile(src: string, dest: string): Promise<void> {
-  try {
-    await fs.rename(src, dest);
-  } catch (e) {
-    // EXDEV (cross-device) fallback: copy + unlink (PRD FR-6.1)
-    if ((e as NodeJS.ErrnoException).code === "EXDEV") {
-      await fs.copyFile(src, dest);
-      await fs.unlink(src);
-    } else throw e;
+/** Resolve a collision according to policy; returns target path or null (keep = skip). */
+export async function resolveCollision(dir: string, fileName: string, policy: SameName): Promise<string | null> {
+  const target = path.join(dir, fileName);
+  if (!(await exists(target))) return target;
+  if (policy === "overwrite") return target;
+  if (policy === "keep") return null;
+  return nextFreeName(dir, fileName);
+}
+
+/** "name (1).ext", "name (2).ext", … — first one that does not exist. */
+export async function nextFreeName(dir: string, fileName: string): Promise<string | null> {
+  const ext = path.extname(fileName);
+  const base = path.basename(fileName, ext);
+  for (let i = 1; i < 10_000; i++) {
+    const candidate = path.join(dir, `${base} (${i})${ext}`);
+    if (!(await exists(candidate))) return candidate;
   }
+  return null;
+}
+
+const errCode = (e: unknown) => (e as NodeJS.ErrnoException).code ?? "";
+// link() unsupported here (FAT/exFAT, some network shares) → fall back to rename
+const NO_LINK = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EMLINK", "EINVAL", "EACCES"]);
+
+/** Put `from` at `target` without ever replacing an existing file there: link() fails
+ *  with EEXIST instead of overwriting, so two writers can't clobber each other. */
+async function claim(from: string, target: string): Promise<void> {
+  try {
+    await fs.link(from, target);
+    await fs.unlink(from);
+  } catch (e) {
+    if (!NO_LINK.has(errCode(e))) throw e; // EEXIST / EXDEV / ENOENT go to the caller
+    if (await exists(target)) throw Object.assign(new Error(`EEXIST: ${target}`), { code: "EEXIST" });
+    await fs.rename(from, target); // best effort: no atomic claim on this filesystem
+  }
+}
+
+/** Copy to a temp file next to the target, keep timestamps, then claim the target.
+ *  A copy that fails half-way leaves no partial file under the real name. */
+async function copyInto(src: string, target: string): Promise<void> {
+  const tmp = path.join(path.dirname(target), `.${path.basename(target)}.fo-${randomBytes(4).toString("hex")}.tmp`);
+  try {
+    await fs.copyFile(src, tmp);
+    const st = await fs.stat(src);
+    await fs.utimes(tmp, st.atime, st.mtime);
+    await claim(tmp, target);
+  } catch (e) {
+    await fs.rm(tmp, { force: true });
+    throw e;
+  }
+}
+
+/** Move a file, failing with EEXIST rather than replacing an existing target.
+ *  Cross-device moves copy (timestamps kept) and only then remove the source. */
+export async function moveFile(src: string, target: string): Promise<void> {
+  try {
+    await claim(src, target);
+  } catch (e) {
+    if (errCode(e) !== "EXDEV") throw e;
+    await copyInto(src, target);
+    await fs.unlink(src);
+  }
+}
+
+export async function copyFile(src: string, target: string): Promise<void> {
+  await copyInto(src, target);
+}
+
+const samePath = (a: string, b: string) =>
+  process.platform === "win32" || process.platform === "darwin"
+    ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() // case-insensitive by default
+    : path.resolve(a) === path.resolve(b);
+
+export interface PlaceResult {
+  status: "done" | "skipped" | "in-place";
+  target?: string;
+  backup?: string; // where an overwritten file was kept
+}
+
+/**
+ * Move or copy one file into `destDir`, honouring the same-name policy:
+ * - a file already in `destDir` is left alone (re-running an organize is a no-op);
+ * - "overwrite" first moves the existing file into `backupDir`, so undo can restore it;
+ * - collisions that appear while we work (another writer) are retried, never clobbered.
+ */
+export async function placeFile(
+  srcPath: string, destDir: string, opts: { move: boolean; sameName: SameName; backupDir: string }
+): Promise<PlaceResult> {
+  if (samePath(path.dirname(srcPath), destDir)) return { status: "in-place" };
+  await fs.mkdir(destDir, { recursive: true });
+  const name = path.basename(srcPath);
+  for (let attempt = 0; attempt < 20; attempt++) {
+    let target = await resolveCollision(destDir, name, opts.sameName);
+    if (target === null) return { status: "skipped" };
+    if (samePath(target, srcPath)) return { status: "in-place" };
+    let backup: string | undefined;
+    if (await exists(target)) {
+      // overwrite policy: keep the old file so the run stays reversible (FR-11.4)
+      await fs.mkdir(opts.backupDir, { recursive: true });
+      backup = (await resolveCollision(opts.backupDir, name, "suffix")) ?? undefined;
+      if (!backup) throw new Error("no free backup name");
+      await moveFile(target, backup);
+    }
+    try {
+      if (opts.move) await moveFile(srcPath, target);
+      else await copyFile(srcPath, target);
+      return { status: "done", target, backup };
+    } catch (e) {
+      if (backup) await moveFile(backup, target).catch(() => undefined); // put it back
+      if (errCode(e) !== "EEXIST") throw e;
+      target = ""; // someone took the name meanwhile: resolve again
+    }
+  }
+  throw new Error(`could not claim a free name for ${name}`);
 }
 
 /** Organize a batch. History lines are appended per completed op. */
 export async function organize(srcDir: string, plan: OrganizePlan[], opts: OrganizeOptions): Promise<OrganizeResult> {
-  const historyFile = historyFileFor(srcDir, opts.historyDir);
-  await fs.mkdir(path.dirname(historyFile), { recursive: true });
-  await fs.writeFile(historyFile, `# organize - ${srcDir} - ${opts.move ? "move" : "copy"}\n`, "utf8");
+  const historyFile = await createHistoryFile(srcDir, opts.historyDir, `# organize - ${srcDir} - ${opts.move ? "move" : "copy"}\n`);
+  const backupDir = historyFile.replace(/\.txt$/, ".replaced");
 
-  const result: OrganizeResult = { organized: 0, copied: 0, failed: [], historyFile };
+  const result: OrganizeResult = { organized: 0, copied: 0, skipped: 0, unchanged: 0, failed: [], historyFile };
   const createdDirs = new Set<string>();
   const verb = opts.move ? OP.moved : OP.copied;
   const total = plan.reduce((n, group) => n + (group.dest ? group.files.length : 0), 0);
   let done = 0;
 
-  for (const group of plan) {
+  outer: for (const group of plan) {
     if (!group.dest) continue; // no destination computed
     for (const f of group.files) {
+      if (opts.shouldStop?.()) {
+        result.cancelled = true;
+        break outer;
+      }
       try {
-        // record dirs this run creates (leaf + missing parents), bounded at srcDir (FR-6.6)
+        // record dirs this run creates (leaf + missing parents), bounded at srcDir (FR-6.6);
+        // a destination that already existed is never recorded, so undo won't remove it
         let probe = group.dest;
         const boundary = (p: string) => p === srcDir || srcDir.startsWith(p + path.sep); // srcDir or any ancestor
         while (!boundary(probe) && path.dirname(probe) !== probe) {
@@ -104,19 +214,18 @@ export async function organize(srcDir: string, plan: OrganizePlan[], opts: Organ
           createdDirs.add(probe);
           probe = path.dirname(probe);
         }
-        await fs.mkdir(group.dest, { recursive: true });
-        createdDirs.add(group.dest);
-        const target = await resolveCollision(group.dest, path.basename(f.path), opts.sameName);
-        if (target === null) {
+        const res = await placeFile(f.path, group.dest, { move: opts.move, sameName: opts.sameName, backupDir });
+        if (res.status === "in-place") {
+          result.unchanged++;
+        } else if (res.status === "skipped") {
+          result.skipped++;
           await fs.appendFile(historyFile, `${OP.skipped} - ${f.path} -> ${group.dest}\n`);
-          opts.onProgress?.(++done, total);
-          continue;
+        } else {
+          if (res.backup) await fs.appendFile(historyFile, `${OP.replaced} - ${res.target} -> ${res.backup}\n`);
+          await fs.appendFile(historyFile, `${verb} - ${f.path} -> ${res.target}\n`);
+          if (opts.move) result.organized++;
+          else result.copied++;
         }
-        if (opts.move) await moveFile(f.path, target);
-        else await fs.copyFile(f.path, target);
-        await fs.appendFile(historyFile, `${verb} - ${f.path} -> ${target}\n`);
-        if (opts.move) result.organized++;
-        else result.copied++;
       } catch (e) {
         const error = String((e as Error).message);
         result.failed.push({ path: f.path, error });
@@ -141,17 +250,56 @@ export async function organizeSingle(
   opts: { move: boolean; sameName: SameName; historyFile: string }
 ): Promise<{ ok: boolean; target?: string; error?: string }> {
   try {
-    await fs.mkdir(destDir, { recursive: true });
-    const target = await resolveCollision(destDir, path.basename(f.path), opts.sameName);
-    if (target === null) return { ok: false, error: "exists (keep policy)" };
-    if (opts.move) await moveFile(f.path, target);
-    else await fs.copyFile(f.path, target);
-    await fs.appendFile(
-      opts.historyFile,
-      `${opts.move ? OP.moved : OP.copied} - ${f.path} -> ${target}\n`
-    );
-    return { ok: true, target };
+    const backupDir = opts.historyFile.replace(/\.txt$/, ".replaced");
+    const res = await placeFile(f.path, destDir, { move: opts.move, sameName: opts.sameName, backupDir });
+    if (res.status === "in-place") return { ok: false, error: "already in destination" };
+    if (res.status === "skipped") return { ok: false, error: "exists (keep policy)" };
+    if (res.backup) await fs.appendFile(opts.historyFile, `${OP.replaced} - ${res.target} -> ${res.backup}\n`);
+    await fs.appendFile(opts.historyFile, `${opts.move ? OP.moved : OP.copied} - ${f.path} -> ${res.target}\n`);
+    return { ok: true, target: res.target };
   } catch (e) {
     return { ok: false, error: String((e as Error).message) };
   }
+}
+
+export interface PreviewEntry {
+  path: string;
+  action: "move" | "copy" | "rename" | "replace" | "skip" | "in-place";
+  target?: string; // final path for move/copy/rename/replace
+}
+
+/** Dry run of `organize`: what would happen to each file, without touching anything.
+ *  Name clashes inside the batch itself (two "a.txt" into one folder) are accounted for. */
+export async function previewPlan(plan: OrganizePlan[], opts: { move: boolean; sameName: SameName }): Promise<PreviewEntry[]> {
+  const out: PreviewEntry[] = [];
+  const claimed = new Set<string>(); // targets taken earlier in this batch
+  const taken = async (p: string) => claimed.has(path.resolve(p)) || (await exists(p));
+  for (const group of plan) {
+    if (!group.dest) continue;
+    for (const f of group.files) {
+      if (samePath(path.dirname(f.path), group.dest)) {
+        out.push({ path: f.path, action: "in-place" });
+        continue;
+      }
+      const name = path.basename(f.path);
+      let target = path.join(group.dest, name);
+      let action: PreviewEntry["action"] = opts.move ? "move" : "copy";
+      if (await taken(target)) {
+        if (opts.sameName === "keep") {
+          out.push({ path: f.path, action: "skip", target });
+          continue;
+        }
+        if (opts.sameName === "overwrite" && !claimed.has(path.resolve(target))) {
+          action = "replace";
+        } else {
+          const ext = path.extname(name), base = path.basename(name, ext);
+          for (let i = 1; await taken(target); i++) target = path.join(group.dest, `${base} (${i})${ext}`);
+          action = "rename";
+        }
+      }
+      claimed.add(path.resolve(target));
+      out.push({ path: f.path, action, target });
+    }
+  }
+  return out;
 }

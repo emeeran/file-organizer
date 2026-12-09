@@ -97,7 +97,7 @@ describe.skipIf(!electron || !hasDisplay)("e2e: the real app", () => {
     expect(obs.history).toEqual([{ text: "5 ops, 0 undone", button: "Undo", disabled: false }]);
     expect(obs.undone).toBe("Reverted 5 files.");
     expect(obs.treeAfterUndo).toEqual(["backup.zip", "book.epub", "notes.txt", "photo.jpg", "report.pdf"]);
-    expect(obs.historyAfterUndo).toEqual([{ text: "5 ops, 5 undone", button: "Undo again", disabled: true }]);
+    expect(obs.historyAfterUndo).toEqual([{ text: "5 ops, 5 undone", button: "Undone", disabled: true }]);
     expect(obs.treeAfterUndoAgain).toEqual(obs.treeAfterUndo);
   });
 

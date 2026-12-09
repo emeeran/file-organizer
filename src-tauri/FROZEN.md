@@ -20,6 +20,13 @@ The 2026-12-09 review found bugs in both engines; fixes land only in Electron
 - `proc.rs`: output over the byte cap kills the child, so long PDFs extract as "".
 - `extract.rs`: DOCX text split mid-word; `rules.rs` recompiles regexes per file.
 
+## API drift since the freeze
+The Electron IPC changed after the freeze (2026-12-09 review fixes): grouping calls and
+organize plans now refer to the main process's last scan by file path, and there are new
+calls (`op:cancel`, `organize:preview`, `history:open`, `auto-event`). The shared renderer
+uses them, so a Tauri build of the current renderer will not work until `src/tauri/bridge.ts`
+and `lib.rs` are updated to match `src/preload/preload.ts`.
+
 ## Reviving it
 Port the TASKS.md M6 fixes from `src/main`, add `cargo test` + clippy to CI, and add a
 shared fixture suite asserting identical output from both engines before shipping again.

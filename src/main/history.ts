@@ -1,10 +1,10 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { UndoResult } from "./types";
-import { OP, historyDirFor } from "./organize";
+import { OP, historyDirFor, legacyHistoryDirFor, moveFile, nextFreeName } from "./organize";
 
 export interface HistoryOp {
-  kind: string; // ORGANIZED | COPIED | FAILED | SKIPPED | UNDONE
+  kind: string; // ORGANIZED | COPIED | REPLACED | FAILED | SKIPPED | UNDONE
   src: string;
   dest: string;
   error?: string;
@@ -56,40 +56,58 @@ export async function readHistoryFile(file: string): Promise<ParsedHistory> {
   return parseHistory(content);
 }
 
-/** Revert one history file: moves back moved files, deletes copied files. */
+async function occupied(p: string): Promise<boolean> {
+  try {
+    await fs.lstat(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Revert one history file, newest op first: moved files go back (never over a file that
+ *  now sits at the original path — that one wins and ours is restored under a new name),
+ *  copies are deleted, and files the overwrite policy replaced come back from the backup. */
 export async function undoHistoryFile(
   file: string, onProgress?: (done: number, total: number) => void
 ): Promise<UndoResult> {
   const parsed = await readHistoryFile(file);
-  const result: UndoResult = { reverted: 0, failed: [], removedEmptyDirs: [] };
+  const result: UndoResult = { reverted: 0, restoredAs: [], failed: [], removedEmptyDirs: [] };
   const done = new Set<string>(); // dest paths already handled
+  const ops = parsed.ops.filter((o) => o.kind === OP.moved || o.kind === OP.copied || o.kind === OP.replaced);
   let seen = 0;
 
-  for (const op of parsed.ops) {
-    if (op.kind !== OP.moved && op.kind !== OP.copied) continue;
+  for (const op of [...ops].reverse()) {
+    onProgress?.(++seen, ops.length);
     if (parsed.undone.has(op.dest) || done.has(op.dest)) continue;
     done.add(op.dest);
     try {
+      let back = op.src;
       if (op.kind === OP.copied) {
         await fs.unlink(op.dest); // undo a copy = remove the created copy
       } else {
         await fs.mkdir(path.dirname(op.src), { recursive: true });
-        await fs.rename(op.dest, op.src);
+        if (await occupied(op.src)) {
+          const free = await nextFreeName(path.dirname(op.src), path.basename(op.src));
+          if (!free) throw new Error(`original path is taken: ${op.src}`);
+          back = free;
+        }
+        await moveFile(op.dest, back); // cross-device safe, never replaces an existing file
+        if (back !== op.src) result.restoredAs.push({ path: op.src, as: back });
       }
-      await fs.appendFile(file, `${OP.undone} - ${op.dest} -> ${op.src}\n`);
-      result.reverted++;
+      await fs.appendFile(file, `${OP.undone} - ${op.dest} -> ${back}\n`);
+      if (op.kind !== OP.replaced) result.reverted++;
     } catch (e) {
       result.failed.push({ path: op.dest, error: String((e as Error).message) });
     }
-    onProgress?.(++seen, parsed.ops.length);
   }
 
   // remove now-empty app-created dirs (deepest first, never recursive-delete)
-  const ordered = [...parsed.dirs].sort((a, b) => b.length - a.length);
+  const ordered = [...parsed.dirs, file.replace(/\.txt$/, ".replaced")].sort((a, b) => b.length - a.length);
   for (const dir of ordered) {
     try {
       await fs.rmdir(dir); // fails (non-empty) → left alone, by design
-      result.removedEmptyDirs.push(dir);
+      if (parsed.dirs.includes(dir)) result.removedEmptyDirs.push(dir);
     } catch {
       /* not empty or gone — fine */
     }
@@ -97,20 +115,55 @@ export async function undoHistoryFile(
   return result;
 }
 
-export async function listHistory(historyRoot: string, srcDir: string): Promise<string[]> {
-  const dir = historyDirFor(srcDir, historyRoot);
+/** The source folder a run log belongs to, from its "# organize - <dir> - move" header. */
+async function logSource(file: string): Promise<string | null> {
   try {
-    const entries = await fs.readdir(dir);
-    return entries.filter((f) => f.endsWith(".txt")).sort().reverse().map((f) => path.join(dir, f));
+    const fh = await fs.open(file, "r");
+    try {
+      const buf = Buffer.alloc(4096);
+      const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+      const first = buf.toString("utf8", 0, bytesRead).split("\n")[0];
+      const m = /^# organize - (.*) - (?:move|copy)$/.exec(first);
+      return m ? m[1] : null;
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+async function txtFiles(dir: string): Promise<string[]> {
+  try {
+    return (await fs.readdir(dir)).filter((f) => f.endsWith(".txt")).map((f) => path.join(dir, f));
   } catch {
     return [];
   }
 }
 
-export async function deleteHistoryFile(file: string): Promise<void> {
-  await fs.unlink(file);
+/** Logs from the old per-leaf-name layout that really belong to `srcDir`. */
+async function legacyLogs(historyRoot: string, srcDir: string): Promise<string[]> {
+  const legacy = legacyHistoryDirFor(srcDir, historyRoot);
+  if (legacy === historyDirFor(srcDir, historyRoot)) return [];
+  const out: string[] = [];
+  for (const f of await txtFiles(legacy)) {
+    if ((await logSource(f)) === srcDir) out.push(f);
+  }
+  return out;
 }
 
-export async function clearHistory(historyRoot: string, dirName: string): Promise<void> {
-  await fs.rm(historyDirFor(dirName, historyRoot), { recursive: true, force: true });
+export async function listHistory(historyRoot: string, srcDir: string): Promise<string[]> {
+  const files = [...(await txtFiles(historyDirFor(srcDir, historyRoot))), ...(await legacyLogs(historyRoot, srcDir))];
+  return files.sort((a, b) => path.basename(b).localeCompare(path.basename(a)));
+}
+
+/** Delete one run log (and the backups its overwrites kept — undo is no longer possible). */
+export async function deleteHistoryFile(file: string): Promise<void> {
+  await fs.unlink(file);
+  await fs.rm(file.replace(/\.txt$/, ".replaced"), { recursive: true, force: true });
+}
+
+export async function clearHistory(historyRoot: string, srcDir: string): Promise<void> {
+  await fs.rm(historyDirFor(srcDir, historyRoot), { recursive: true, force: true });
+  for (const f of await legacyLogs(historyRoot, srcDir)) await deleteHistoryFile(f);
 }

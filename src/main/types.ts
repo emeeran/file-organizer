@@ -37,6 +37,7 @@ export interface AppSettings {
   autostart: boolean;
   telemetry: boolean;
   googleBooksKey: string; // optional Google Books API key: adds that catalog to "By ebook genre"
+  onlineLookup: boolean; // ebook grouping may query Open Library / Google Books (PRI-2: off by default)
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -49,17 +50,23 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autostart: false,
   telemetry: false,
   googleBooksKey: "",
+  onlineLookup: false,
 };
 
 export interface OrganizeResult {
   organized: number;
   copied: number;
+  skipped: number; // "keep" policy: a same-name file was already there
+  unchanged: number; // already in their destination folder
+  cancelled?: boolean; // stopped early by the user
+
   failed: { path: string; error: string }[];
   historyFile: string;
 }
 
 export interface UndoResult {
   reverted: number;
+  restoredAs: { path: string; as: string }[]; // original path was taken: restored under a new name
   failed: { path: string; error: string }[];
   removedEmptyDirs: string[];
 }

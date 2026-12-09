@@ -15,8 +15,11 @@
     <h1>File Organizer</h1>
     <p class="muted">Pick a folder to organize. Everything is previewed before anything moves — and always reversible.</p>
     <button id="btn-pick" class="primary">Add folder…</button>
+    <label class="path-box">Or type a folder path and press Enter
+      <input type="text" id="path-input" placeholder="/home/me/Downloads" autocomplete="off" spellcheck="false">
+    </label>
     <div id="quick-dirs" class="dir-grid"></div>
-    <h3>Recent</h3>
+    <h3 id="recent-heading">Recent</h3>
     <ul id="recent-dirs" class="dir-list"></ul>
     <p id="start-error" class="error" hidden></p>
   </div>
@@ -24,11 +27,11 @@
   <!-- Main screen -->
   <div id="app-screen" hidden>
     <div id="toolbar">
-      <button id="btn-back" title="Back to start">←</button>
+      <button id="btn-back" title="Back to start" aria-label="Back to start">←</button>
       <span id="current-dir" class="path-label"></span>
       <span class="spacer"></span>
       <label class="toggle-label"><input type="checkbox" id="toggle-recursive"> Subfolders</label>
-      <select id="group-mode">
+      <select id="group-mode" aria-label="Group files">
         <option value="type">By type</option>
         <option value="ext">By extension</option>
         <option value="size">By size</option>
@@ -40,14 +43,19 @@
         <option value="tags">By tags</option>
         <option value="content">By content</option>
       </select>
-      <select id="photo-mode" hidden>
+      <select id="photo-mode" aria-label="Photo grouping" hidden>
         <option value="year">Year</option>
         <option value="month">Year/Month</option>
         <option value="date">Date</option>
         <option value="country">Country</option>
         <option value="city">City</option>
       </select>
-      <select id="ebook-mode" hidden>
+      <select id="audio-mode" aria-label="Audio grouping" hidden>
+        <option value="artist-album">Artist/Album</option>
+        <option value="artist">Artist</option>
+        <option value="album">Album</option>
+      </select>
+      <select id="ebook-mode" aria-label="Ebook grouping" hidden>
         <option value="genre">Genre</option>
         <option value="author">Author</option>
         <option value="publisher">Publisher</option>
@@ -57,8 +65,8 @@
       <button id="btn-undo">Undo</button>
       <button id="btn-rules">Rules</button>
       <button id="btn-auto">Auto</button>
-      <button id="btn-settings" title="Settings">⚙</button>
-      <button id="btn-theme" title="Toggle theme">◐</button>
+      <button id="btn-settings" title="Settings" aria-label="Settings">⚙</button>
+      <button id="btn-theme" title="Toggle theme" aria-label="Toggle theme">◐</button>
     </div>
 
     <div id="panes">
@@ -66,25 +74,26 @@
         <svg id="chart" viewBox="0 0 200 200" width="200" height="200"></svg>
         <ul id="legend"></ul>
       </div>
-      <div id="gutter"></div>
+      <div id="gutter" role="separator" aria-orientation="vertical" aria-label="Resize chart pane" tabindex="0"></div>
       <div id="pane-files">
         <h3 id="group-title"></h3>
-        <ul id="file-list"></ul>
-        <p id="list-more" class="muted" hidden></p>
+        <div id="file-scroll"><ul id="file-list"></ul></div>
       </div>
-      <div id="gutter2"></div>
+      <div id="gutter2" role="separator" aria-orientation="vertical" aria-label="Resize destinations pane" tabindex="0"></div>
       <div id="pane-dest">
         <h3>Destinations</h3>
         <ul id="dest-list"></ul>
-        <p class="muted">Move <input type="radio" name="mv" value="move" id="mv-move"> /
-          Copy <input type="radio" name="mv" value="copy" id="mv-copy"></p>
+        <p class="muted mv-choice" role="radiogroup" aria-label="Move or copy">
+          <label><input type="radio" name="mv" value="move" id="mv-move"> Move</label>
+          <label><input type="radio" name="mv" value="copy" id="mv-copy"> Copy</label></p>
       </div>
     </div>
     <div id="progress-row" class="progress-row" hidden>
-      <span id="progress-text"></span>
-      <progress id="progress" class="progress" max="1" value="0"></progress>
+      <span id="progress-text" aria-live="polite"></span>
+      <progress id="progress" class="progress" max="1" value="0" aria-label="Progress"></progress>
+      <button id="btn-cancel">Cancel</button>
     </div>
-    <p id="status-line" class="muted"></p>
+    <p id="status-line" class="muted" role="status" aria-live="polite"></p>
   </div>
 
   <!-- Rules dialog -->
@@ -96,6 +105,7 @@
     <label><input type="checkbox" id="dirs-from-rules"> Use matched value as folder name</label>
     <div id="rules-list"></div>
     <button id="btn-add-rule">+ Add rule</button>
+    <p id="rules-error" class="error" role="alert" hidden></p>
     <div class="dialog-footer">
       <button id="btn-rules-import">Import</button>
       <button id="btn-rules-export">Export</button>
@@ -108,9 +118,10 @@
   <!-- Auto rules dialog -->
   <dialog id="auto-dialog">
     <h2>Auto organize</h2>
-    <p class="muted">Watch folders and organize new files automatically.</p>
+    <p class="muted">Watch folders and organize new files automatically, once they have finished downloading.</p>
     <div id="auto-list"></div>
-    <button id="btn-add-auto">+ Add auto rule</button>
+    <button id="btn-add-auto">+ Add watch folder</button>
+    <p id="auto-error" class="error" role="alert" hidden></p>
     <div class="dialog-footer">
       <button id="btn-auto-cancel">Close</button>
       <button id="btn-auto-save" class="primary">Save & run</button>
@@ -121,6 +132,12 @@
   <dialog id="confirm-dialog">
     <h2 id="confirm-title">Organize</h2>
     <ul id="confirm-list"></ul>
+    <p id="confirm-summary" class="muted"></p>
+    <p id="confirm-warning" class="warning" hidden>Some files will replace existing files with the same name. The replaced files are kept, and Undo restores them.</p>
+    <details id="confirm-details-wrap" hidden>
+      <summary>Name clashes</summary>
+      <ul id="confirm-details"></ul>
+    </details>
     <div class="dialog-footer">
       <button id="btn-confirm-cancel">Cancel</button>
       <button id="btn-confirm-go" class="primary">Do it</button>
@@ -151,15 +168,16 @@
       <select id="set-same-name">
         <option value="suffix">Add suffix</option>
         <option value="keep">Keep existing</option>
-        <option value="overwrite">Overwrite</option>
+        <option value="overwrite">Replace (old file kept for undo)</option>
       </select>
     </label>
+    <p id="overwrite-note" class="warning" hidden>Same-name files at the destination will be replaced. The replaced versions are kept in the app's history folder until you delete that history entry.</p>
     <label><input type="checkbox" id="set-move"> Move by default (unchecked = copy)</label>
-    <label><input type="checkbox" id="set-multi"> Multi-level destination templates</label>
-    <label>Preview list limit <input type="number" id="set-preview-limit" min="10" max="5000"></label>
     <label><input type="checkbox" id="set-autostart"> Start automatically at login</label>
-    <label><input type="checkbox" id="set-telemetry"> Share anonymous usage counts (off by default)</label>
-    <label>Google Books API key (optional: adds Google Books to "By ebook genre")
+    <label><input type="checkbox" id="set-telemetry"> Keep anonymous usage counts on this computer (off by default; nothing is sent)</label>
+    <label><input type="checkbox" id="set-online"> Look up books online for "By ebook details" (off by default)</label>
+    <p class="muted small">Sends ISBNs, and the titles and authors of EPUB/MOBI books, to Open Library (and Google Books if a key is set). PDFs are only looked up when they contain an ISBN.</p>
+    <label>Google Books API key (optional, needs online lookup)
       <input type="password" id="set-google-key" placeholder="leave empty to use Open Library only" autocomplete="off">
     </label>
     <div class="dialog-footer">

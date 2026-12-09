@@ -96,39 +96,41 @@ Frozen: Electron is the supported build; see `src-tauri/FROZEN.md`. Open items b
 
 ## M6 — Review fixes (Electron; from the 2026-12-09 code review)
 
-Electron-only now that Tauri is frozen. Paths are where to start looking; confirm before fixing.
+Electron-only now that Tauri is frozen. Regression tests: `tests/safety.test.ts` (data safety, rules, auto), `tests/ebook.test.ts` (opt-in lookups, oversized EPUB chapter), e2e (preview/confirm/undo flow).
+Notes: the main process now keeps the last scan and the renderer sends file *paths* (grouping, plans);
+overwrite backups live next to each run log as `<log>.replaced/`; history folders are `<leaf>-<hash>` (old per-leaf logs still listed when their header names this folder).
 
 Data safety
-- [ ] T6.1 Metadata path traversal: sanitize every segment of audio/tag group keys; `destFor`/`joinDest` must not keep `..` or treat metadata keys as absolute; main rejects destinations outside srcDir unless rule-set (`renderer.ts` destFor/joinDest, `exif.ts` audioGroup, `tags.ts`)
-- [ ] T6.2 Undo overwrites a newer file at the original path — check `src` is free, else restore with a suffix (`history.ts` undo)
-- [ ] T6.3 Re-running a recursive organize renames files already in their destination (`x (1).jpg`) — skip when dest dir is the file's own dir (`organize.ts`)
-- [ ] T6.4 Overwrite policy is unrecoverable — trash/back up the replaced file and log it so undo can restore (FR-11.4)
-- [ ] T6.5 Undo across drives fails (plain `rename`) — reuse the cross-device move helper (`history.ts`)
-- [ ] T6.6 History keyed by folder basename + 1 s timestamps — key by full-path hash, ms timestamps, exclusive create (`organize.ts`)
-- [ ] T6.7 Absolute rule destinations become relative (`/mnt/usb/x` → `<src>/mnt/usb/x`, `C:/x` → `C-/x`) — preserve root/drive in `expandTemplate` (`rules.ts`)
-- [ ] T6.8 Unreadable files (encrypted PDF etc.) satisfy `not-contains` — tri-state extraction result (`extract.ts`, `rules.ts`)
-- [ ] T6.9 Auto-organize: wait for size/mtime to settle; ignore `.crdownload/.partial/.!qB/.aria2/.opdownload`; serialize events to avoid same-name overwrite races (`auto.ts`)
-- [ ] T6.10 Main trusts renderer paths: `history:delete` unlinks any path; validate IPC payloads, resolve history ids under historyRoot (`main.ts`)
-- [ ] T6.11 Undo can rmdir a destination folder that existed before the run (`organize.ts` created-dirs)
-- [ ] T6.12 Copy fallback loses mtime and can leave partial files — temp name + utimes + rename (`organize.ts`)
+- [x] T6.1 Metadata path traversal: sanitize every segment of audio/tag group keys; `destFor`/`joinDest` must not keep `..` or treat metadata keys as absolute; main rejects destinations outside srcDir unless rule-set (`renderer.ts` destFor/joinDest, `exif.ts` audioGroup, `tags.ts`)
+- [x] T6.2 Undo overwrites a newer file at the original path — check `src` is free, else restore with a suffix (`history.ts` undo)
+- [x] T6.3 Re-running a recursive organize renames files already in their destination (`x (1).jpg`) — skip when dest dir is the file's own dir (`organize.ts`)
+- [x] T6.4 Overwrite policy is unrecoverable — trash/back up the replaced file and log it so undo can restore (FR-11.4)
+- [x] T6.5 Undo across drives fails (plain `rename`) — reuse the cross-device move helper (`history.ts`)
+- [x] T6.6 History keyed by folder basename + 1 s timestamps — key by full-path hash, ms timestamps, exclusive create (`organize.ts`)
+- [x] T6.7 Absolute rule destinations become relative (`/mnt/usb/x` → `<src>/mnt/usb/x`, `C:/x` → `C-/x`) — preserve root/drive in `expandTemplate` (`rules.ts`)
+- [x] T6.8 Unreadable files (encrypted PDF etc.) satisfy `not-contains` — tri-state extraction result (`extract.ts`, `rules.ts`)
+- [x] T6.9 Auto-organize: wait for size/mtime to settle; ignore `.crdownload/.partial/.!qB/.aria2/.opdownload`; serialize events to avoid same-name overwrite races (`auto.ts`)
+- [x] T6.10 Main trusts renderer paths: `history:delete` unlinks any path; validate IPC payloads, resolve history ids under historyRoot (`main.ts`)
+- [x] T6.11 Undo can rmdir a destination folder that existed before the run (`organize.ts` created-dirs)
+- [x] T6.12 Copy fallback loses mtime and can leave partial files — temp name + utimes + rename (`organize.ts`)
 
 Broken behaviour
-- [ ] T6.13 Auto rules created in the UI have no conditions and never match — add a condition editor (or reuse global rules); fix misleading status line
-- [ ] T6.14 Settings writes clobber each other (stale `state.settings`; can re-enable telemetry) (`renderer.ts` settings dialog)
-- [ ] T6.15 `readTags` rejects on Linux when `getfattr` is present (non-zero exit for untagged files) (`tags.ts`)
-- [ ] T6.16 Regex rule values lowercased and split on `,`/`|` (`\D`→`\d`, `{1,3}` broken) (`rules.ts` splitMulti)
-- [ ] T6.17 Rule editor: deleted rows reappear, Cancel doesn't revert, ids by row index
-- [ ] T6.18 Errors swallowed: organize/undo/regroup have no try/catch; scan errors dropped; openDir errors shown in hidden element
-- [ ] T6.19 Auto-organize sets `type: ""` (use `typeForExt`); `startsWith` dest guard matches `/x/Sorted2` (`auto.ts`)
-- [ ] T6.20 EPUB metadata lost when a chapter inflates past 1 MB (`ebook.ts` zipText)
-- [ ] T6.21 Clear history / delete entry have no confirmation; overwrite policy has no warning
+- [x] T6.13 Auto rules created in the UI have no conditions and never match — add a condition editor (or reuse global rules); fix misleading status line
+- [x] T6.14 Settings writes clobber each other (stale `state.settings`; can re-enable telemetry) (`renderer.ts` settings dialog)
+- [x] T6.15 `readTags` rejects on Linux when `getfattr` is present (non-zero exit for untagged files) (`tags.ts`)
+- [x] T6.16 Regex rule values lowercased and split on `,`/`|` (`\D`→`\d`, `{1,3}` broken) (`rules.ts` splitMulti)
+- [x] T6.17 Rule editor: deleted rows reappear, Cancel doesn't revert, ids by row index
+- [x] T6.18 Errors swallowed: organize/undo/regroup have no try/catch; scan errors dropped; openDir errors shown in hidden element
+- [x] T6.19 Auto-organize sets `type: ""` (use `typeForExt`); `startsWith` dest guard matches `/x/Sorted2` (`auto.ts`)
+- [x] T6.20 EPUB metadata lost when a chapter inflates past 1 MB (`ebook.ts` zipText)
+- [x] T6.21 Clear history / delete entry have no confirmation; overwrite policy has no warning
 
 Privacy
-- [ ] T6.22 Ebook online lookups send filename-derived titles/authors of every PDF with no opt-in — add "Look up books online" (default off) + only book-like PDFs (PRI-2)
-- [ ] T6.23 Telemetry label says "Share" though nothing is sent; settings.json type-checking
+- [x] T6.22 Ebook online lookups send filename-derived titles/authors of every PDF with no opt-in — add "Look up books online" (default off) + only book-like PDFs (PRI-2)
+- [x] T6.23 Telemetry label says "Share" though nothing is sent; settings.json type-checking
 
 Performance / UX
-- [ ] T6.24 Precompile regexes per rule set; AND-mode short-circuit before expensive content checks (`rules.ts`)
-- [ ] T6.25 Virtualize file list; stop sending full FileInfo[] over IPC per regroup; cancel for long operations
-- [ ] T6.26 Preview dialog showing per-file renames/collisions/skips before organize
+- [x] T6.24 Precompile regexes per rule set; AND-mode short-circuit before expensive content checks (`rules.ts`)
+- [x] T6.25 Virtualize file list; stop sending full FileInfo[] over IPC per regroup; cancel for long operations
+- [x] T6.26 Preview dialog showing per-file renames/collisions/skips before organize
 - [ ] T6.27 CI: run e2e (Electron binary + xvfb on Linux), lint (T0.3), `npm ci`, `npm audit`
