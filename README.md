@@ -2,30 +2,11 @@
 
 Cross-platform desktop app that organizes files into folders by rules, metadata and content — one click, always reversible. Built per `PRD.md` (a clean-room clone of Easy File Organizer's workflow, without its security/privacy defects).
 
-Two builds share the same renderer and behaviour:
+**Electron is the supported build.** All fixes and features land in `src/main` (engine), `src/preload` and `src/renderer`.
 
-- **Tauri 2 + Rust** (current, ~8 MB installed deb, no Node runtime). This is the lightweight build.
-- **Electron** (kept as the behavioural spec; its vitest/e2e suite still runs).
+The **Tauri 2 + Rust** build (`src-tauri/`, `src/tauri/bridge.ts`) is **frozen as of 2026-12-09** at 0.3.2 plus native EXIF parsing (branch `native-exif`). Its code stays in the repo and still builds, but it is not maintained: engine fixes are not ported to Rust, CI does not test it, and it will drift from Electron. See `src-tauri/FROZEN.md` for why and for what it would take to revive it.
 
 ## Run
-
-Tauri build (Rust ≥ 1.77, `webkit2gtk-4.1`, `cargo-tauri`):
-
-```bash
-npm install              # JS deps used by the UI build
-npm run ui               # esbuild → dist-ui/ (renderer + Tauri bridge)
-npm run start:tauri      # cargo tauri dev
-npm run dist:tauri       # cargo tauri build --bundles deb → src-tauri/target/release/bundle/deb/
-```
-
-Smoke-test the built deb (Xvfb + tesseract + gcc needed; drives the real window,
-verifies scan/grouping/organize/undo/history/settings/auto/single-instance/close):
-
-```bash
-node tests/tauri-smoke/smoke.mjs     # screenshots land in tests/tauri-smoke/shots/
-```
-
-Electron build:
 
 ```bash
 npm install          # installs Electron binary + all deps
@@ -34,6 +15,19 @@ npm start            # launches the app
 npm test             # vitest: engine tests, plus an e2e run of the real app (needs the Electron binary and a display)
 npm run dist         # electron-builder → release/ (NSIS, dmg, AppImage, deb, snap)
 ```
+
+### Frozen Tauri build (unmaintained)
+
+Rust ≥ 1.77, `webkit2gtk-4.1`, `cargo-tauri`:
+
+```bash
+npm run ui               # esbuild → dist-ui/ (renderer + Tauri bridge)
+npm run start:tauri      # cargo tauri dev
+npm run dist:tauri       # cargo tauri build --bundles deb → src-tauri/target/release/bundle/deb/
+node tests/tauri-smoke/smoke.mjs     # Xvfb + tesseract + gcc; screenshots in tests/tauri-smoke/shots/
+```
+
+The renderer is shared, so renderer changes reach the frozen build too; anything that adds or changes an IPC command will not work there unless `src-tauri/src/lib.rs` and `bridge.ts` are updated as well.
 
 ## Architecture
 
@@ -56,7 +50,7 @@ src/main/       Electron main process
 src/preload/    sandboxed contextBridge API (the only renderer→main channel)
 src/renderer/   UI: start screen, three panes, SVG donut chart, rules/auto/settings dialogs
 src/tauri/      bridge.ts: same window.organizer API over Tauri invoke/listen
-src-tauri/src/  Rust backend mirroring the Electron engines
+src-tauri/src/  Rust backend mirroring the Electron engines (frozen, unmaintained)
   scan.rs rules.rs organize.rs history.rs exif.rs ebook.rs catalog.rs genres.rs
   extract.rs tags.rs auto.rs telemetry.rs settings.rs engine.rs lib.rs
 ui.mjs          builds dist-ui/ (bridge + renderer, Tauri CSP replaces the meta CSP)
@@ -108,7 +102,7 @@ resources/exiftool/win/exiftool.exe   # Windows
 resources/exiftool/pl/exiftool        # macOS/Linux
 ```
 
-Download from <https://exiftool.org> (Artistic License — redistribution permitted with attribution). If no bundled binary is present, the app falls back to an `exiftool` on PATH; if neither exists, photo/audio organizing shows a "No EXIF" group instead of failing (FR-7.4). Both builds share this layout (the Tauri deb ships the folder under `/usr/lib/File Organizer/resources/exiftool`).
+Download from <https://exiftool.org> (Artistic License — redistribution permitted with attribution). exiftool is optional: photo and video dates/GPS are parsed natively. It is only a fallback for files the native parser can't read and for audio tags. If no bundled binary is present, the app falls back to an `exiftool` on PATH; if neither exists, those files show a "No EXIF" / "No tags" group instead of failing (FR-7.4). Both builds share this layout (the Tauri deb ships the folder under `/usr/lib/File Organizer/resources/exiftool`).
 
 PDF text (content rules, ISBNs inside PDFs) uses `poppler-utils` (`pdftotext`, `pdfinfo`); the Tauri deb depends on it and degrades to "no text" when missing.
 
