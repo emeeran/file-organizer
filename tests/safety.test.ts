@@ -249,3 +249,19 @@ describe("auto-organize", () => {
     }
   });
 });
+
+describe("moves out of a folder the app may not write to", () => {
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("fails cleanly, leaving no extra copy behind", async () => {
+    const src = path.join(tmp, "ro"), out = path.join(tmp, "out");
+    const a = await file(path.join(src, "a.txt"), "keep");
+    await fs.chmod(src, 0o555); // can read and link from it, can't unlink from it
+    try {
+      const res = await organize(src, [{ dest: out, files: [fi(a)] }], { move: true, sameName: "suffix", historyDir });
+      expect(res.failed).toHaveLength(1);
+      expect(await read(a)).toBe("keep");
+      expect(await fs.readdir(out).catch(() => [])).toEqual([]);
+    } finally {
+      await fs.chmod(src, 0o755);
+    }
+  });
+});

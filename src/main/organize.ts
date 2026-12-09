@@ -99,11 +99,18 @@ const NO_LINK = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EMLINK", "
 async function claim(from: string, target: string): Promise<void> {
   try {
     await fs.link(from, target);
-    await fs.unlink(from);
   } catch (e) {
     if (!NO_LINK.has(errCode(e))) throw e; // EEXIST / EXDEV / ENOENT go to the caller
     if (await exists(target)) throw Object.assign(new Error(`EEXIST: ${target}`), { code: "EEXIST" });
     await fs.rename(from, target); // best effort: no atomic claim on this filesystem
+    return;
+  }
+  try {
+    await fs.unlink(from);
+  } catch (e) {
+    // source can't be removed (locked on Windows, read-only dir): undo our link, report the real error
+    await fs.unlink(target).catch(() => undefined);
+    throw e;
   }
 }
 
