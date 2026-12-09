@@ -8,7 +8,7 @@ import { listHistory, readHistoryFile, undoHistoryFile, deleteHistoryFile, clear
 import { matchRules, type RulesConfig, type RuleCtx } from "./rules";
 import { SettingsStore } from "./settings";
 import { contentContains, contentGroup, contentText } from "./extract";
-import { readExif, photoGroup, audioGroup, exiftoolAvailable } from "./exif";
+import { readExif, photoGroup, audioGroup } from "./exif";
 import { readTags } from "./tags";
 import { groupEbooks, type BookMode } from "./ebook";
 import { Catalog } from "./catalog";
@@ -222,7 +222,8 @@ async function registerIpc(): Promise<void> {
 
   ipcMain.handle("auto:get", async () => {
     const ao = ensureAutoOrganizer();
-    return { rules: await ao.load(), exifAvailable: exiftoolAvailable() };
+    // photo/video metadata is parsed natively, so EXIF is always readable
+    return { rules: await ao.load(), exifAvailable: true };
   });
 
   ipcMain.handle("auto:set", async (_e, rules: AutoRule[]) => {
