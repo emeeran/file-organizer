@@ -22,6 +22,7 @@ globalThis.fetch = (async () =>
 // online book lookups are opt-in; this run uses the fake catalog above
 fsSync.mkdirSync(app.getPath("userData"), { recursive: true });
 fsSync.writeFileSync(path.join(app.getPath("userData"), "settings.json"), JSON.stringify({ onlineLookup: true }));
+// eslint-disable-next-line @typescript-eslint/no-require-imports -- must load the built app after the stubs above
 require(path.join(process.env.E2E_APP_DIR!, "dist", "main.js"));
 
 // ---- snapshots evaluated in the renderer; each returns null until the UI reached that state ----

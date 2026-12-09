@@ -23,6 +23,7 @@ const hasDisplay = process.platform !== "linux" || !!(process.env.DISPLAY || pro
 const FIXTURE = { "photo.jpg": "jpg", "notes.txt": "notes", "report.pdf": "%PDF", "backup.zip": "zip" };
 
 function runApp(electronBinary: string, harness: string, userData: string, inbox: string) {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- dropped from the child env on purpose
   const { ELECTRON_RUN_AS_NODE, ...env } = process.env;
   const child = spawn(
     electronBinary,

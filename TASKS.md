@@ -9,7 +9,7 @@ Unchecked = intentionally not done in round 1 (noted why). ✦ = milestone exit 
 
 - [x] T0.1 Init repo: Electron + TypeScript + esbuild, vitest, electron-builder; CI skeleton [§10]
 - [x] T0.2 Hardened window shell: contextIsolation, sandboxed preload + typed contextBridge, strict CSP, no nodeIntegration/webview [SEC-1, SEC-2] (fuses → T4.12)
-- [ ] T0.3 eslint `no-global-scope` rule in main/ renderer boundaries [§10] — CI (tsc+build+test on 3 OSes) done; linter rule pending
+- [x] T0.3 eslint boundary rules (renderer ↛ Node/Electron/engines; engines ↛ Electron/UI) in `eslint.config.mjs`, run in CI [§10]
 
 ## M1 — Core loop
 
@@ -133,4 +133,4 @@ Performance / UX
 - [x] T6.24 Precompile regexes per rule set; AND-mode short-circuit before expensive content checks (`rules.ts`)
 - [x] T6.25 Virtualize file list; stop sending full FileInfo[] over IPC per regroup; cancel for long operations
 - [x] T6.26 Preview dialog showing per-file renames/collisions/skips before organize
-- [ ] T6.27 CI: run e2e (Electron binary + xvfb on Linux), lint (T0.3), `npm ci`, `npm audit`
+- [x] T6.27 CI: run e2e (Electron binary + xvfb on Linux), lint (T0.3), `npm ci`, `npm audit`

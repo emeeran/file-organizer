@@ -1,6 +1,5 @@
 import { app, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage, shell, type IpcMainInvokeEvent } from "electron";
 import path from "node:path";
-import fsSync from "node:fs";
 import { promises as fs } from "node:fs";
 import { scanDir, groupFiles } from "./scan";
 import { organize, previewPlan } from "./organize";
@@ -199,6 +198,7 @@ async function checkPlan(srcDir: string, plan: unknown): Promise<{ dest: string;
 }
 
 /** ipcMain.handle, but only for our own window's page. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- handlers validate their own arguments
 function handle(channel: string, fn: (e: IpcMainInvokeEvent, ...args: any[]) => unknown): void {
   ipcMain.handle(channel, (e, ...args) => {
     if (!main_window || e.sender !== main_window.webContents || !e.senderFrame?.url.startsWith("file://")) {

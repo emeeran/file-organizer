@@ -126,4 +126,10 @@ Undo parses the log (crash-safe: only completed ops are logged), reverts moves, 
 
 ## CI
 
-`.github/workflows/ci.yml` runs typecheck + build + tests on Ubuntu, macOS and Windows for every push.
+`.github/workflows/ci.yml`, on every push and pull request:
+
+- **Ubuntu, macOS, Windows:** `npm ci`, `npm run lint` (typescript-eslint + process-boundary rules: the renderer can't import Node/Electron or engines, engines can't import Electron or UI), `tsc --noEmit`, build, vitest.
+- **Ubuntu** also downloads the Electron binary and runs the e2e suite against the real app under Xvfb (`xvfb-run -a npm test`). Elsewhere the e2e suite skips itself.
+- **audit:** `npm audit --omit=dev --audit-level=high` on shipped dependencies.
+
+The frozen Tauri build is not tested in CI.
