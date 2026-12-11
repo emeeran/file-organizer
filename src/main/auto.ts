@@ -62,6 +62,7 @@ export class AutoOrganizer {
       storeFile: string;
       sameName: () => SameName;
       move: () => boolean;
+      sanitizeNames?: () => boolean;
       ctx: () => RuleCtx;
       settleMs?: number; // how long size+mtime must stay unchanged (default 2 s)
       maxWaitMs?: number; // give up on a file that keeps changing (default 30 min)
@@ -153,6 +154,7 @@ export class AutoOrganizer {
       if (isInside(destDir, rule.src) && isInside(path.dirname(full), destDir)) return; // already there
       const res = await organizeSingle(info, destDir, {
         move: this.deps.move(), sameName: this.deps.sameName(), historyFile,
+        sanitizeNames: this.deps.sanitizeNames?.() ?? false,
       });
       this.onChange?.({ type: "organized", ruleId: rule.id, file: full, error: res.ok ? undefined : res.error });
     } catch (e) {

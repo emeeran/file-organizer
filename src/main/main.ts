@@ -92,6 +92,7 @@ function ensureAutoOrganizer(): AutoOrganizer {
       storeFile: path.join(userDataPath(), "auto-rules.json"),
       sameName: () => cachedSettings?.sameName ?? "suffix",
       move: () => cachedSettings?.move ?? true,
+      sanitizeNames: () => cachedSettings?.sanitizeNames ?? false,
       ctx: autoCtx,
     });
     autoOrganizer.onChange = (ev) => {
@@ -281,7 +282,7 @@ async function registerIpc(): Promise<void> {
   handle("organize:preview", async (_e, rawPlan: unknown) => {
     const { dir } = scanned();
     const s = await getSettings();
-    return previewPlan(await checkPlan(dir, rawPlan), { move: s.move, sameName: s.sameName });
+    return previewPlan(await checkPlan(dir, rawPlan), { move: s.move, sameName: s.sameName, sanitizeNames: s.sanitizeNames });
   });
 
   handle("organize", async (_e, rawPlan: unknown) => {
@@ -293,6 +294,8 @@ async function registerIpc(): Promise<void> {
       move: s.move,
       sameName: s.sameName,
       historyDir: historyRoot(),
+      removeEmptyDirs: s.removeEmptyDirs,
+      sanitizeNames: s.sanitizeNames,
       onProgress: progress("Organizing"),
       shouldStop: () => gen !== cancelGen,
     }));

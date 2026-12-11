@@ -11,7 +11,7 @@ export function normalizeSettings(raw: unknown): AppSettings {
     if (ok(o[k])) out[k] = o[k] as AppSettings[K];
   };
   const bool = (v: unknown) => typeof v === "boolean";
-  for (const k of ["move", "recursive", "multiLevel", "autostart", "telemetry", "onlineLookup"] as const) pick(k, bool);
+  for (const k of ["move", "recursive", "multiLevel", "autostart", "telemetry", "onlineLookup", "removeEmptyDirs", "sanitizeNames"] as const) pick(k, bool);
   pick("sameName", (v) => v === "suffix" || v === "keep" || v === "overwrite");
   pick("theme", (v) => v === "light" || v === "dark" || v === "system");
   pick("previewLimit", (v) => Number.isInteger(v) && (v as number) >= 10 && (v as number) <= 5000);

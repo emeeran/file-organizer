@@ -10,6 +10,7 @@ interface Settings {
   move: boolean; recursive: boolean; sameName: "suffix" | "keep" | "overwrite";
   previewLimit: number; multiLevel: boolean; theme: "light" | "dark" | "system";
   autostart: boolean; telemetry: boolean; googleBooksKey: string; onlineLookup: boolean;
+  removeEmptyDirs: boolean; sanitizeNames: boolean;
 }
 interface PreviewEntry { path: string; action: "move" | "copy" | "rename" | "replace" | "skip" | "in-place"; target?: string }
 
@@ -402,7 +403,7 @@ $("mv-copy")?.addEventListener("change", () => void saveSettings({ move: false }
 // ---------- organize: per-file preview, then confirm ----------
 
 const ACTION_TEXT: Record<PreviewEntry["action"], string> = {
-  move: "move", copy: "copy", rename: "renamed (name taken)", replace: "replaces an existing file (old one kept for undo)",
+  move: "move", copy: "copy", rename: "renamed", replace: "replaces an existing file (old one kept for undo)",
   skip: "skipped (name taken, keep policy)", "in-place": "already in place",
 };
 
@@ -463,12 +464,14 @@ $("btn-confirm-go")?.addEventListener("click", () => void guarded(async () => {
   showStatus("Organizing…");
   const res = (await api.organize(currentPlan())) as {
     organized: number; copied: number; skipped: number; unchanged: number; cancelled?: boolean;
+    removedDirs?: string[];
     failed: { path: string; error: string }[];
   };
   await openDir(state.dir); // rescan first: the result line is the last thing to appear
   const extra = [
     res.unchanged ? `${res.unchanged} already in place` : "",
     res.skipped ? `${res.skipped} skipped` : "",
+    res.removedDirs?.length ? `${res.removedDirs.length} empty folder(s) removed` : "",
     res.failed.length ? `${res.failed.length} failed (first: ${res.failed[0].path.split(/[\\/]/).pop()}: ${res.failed[0].error})` : "",
   ].filter(Boolean).join(", ");
   showStatus(
@@ -859,6 +862,8 @@ $("btn-settings")?.addEventListener("click", () => void guarded(async () => {
   ($("set-theme") as HTMLSelectElement).value = s.theme;
   ($("set-same-name") as HTMLSelectElement).value = s.sameName;
   ($("set-move") as HTMLInputElement).checked = s.move;
+  ($("set-remove-empty") as HTMLInputElement).checked = s.removeEmptyDirs;
+  ($("set-sanitize") as HTMLInputElement).checked = s.sanitizeNames;
   ($("set-autostart") as HTMLInputElement).checked = s.autostart;
   ($("set-telemetry") as HTMLInputElement).checked = s.telemetry;
   ($("set-online") as HTMLInputElement).checked = s.onlineLookup;
@@ -880,6 +885,12 @@ $("set-same-name")?.addEventListener("change", async (e) => {
 $("set-move")?.addEventListener("change", async (e) => {
   await saveSettings({ move: (e.target as HTMLInputElement).checked });
   renderDestPreview();
+});
+$("set-remove-empty")?.addEventListener("change", async (e) => {
+  await saveSettings({ removeEmptyDirs: (e.target as HTMLInputElement).checked });
+});
+$("set-sanitize")?.addEventListener("change", async (e) => {
+  await saveSettings({ sanitizeNames: (e.target as HTMLInputElement).checked });
 });
 $("set-autostart")?.addEventListener("change", async (e) => {
   await saveSettings({ autostart: (e.target as HTMLInputElement).checked });

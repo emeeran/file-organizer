@@ -2,7 +2,9 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { organize, OP, resolveCollision } from "../src/main/organize";
+import { organize, OP, previewPlan, resolveCollision } from "../src/main/organize";
+import { undoHistoryFile } from "../src/main/history";
+import { sanitizeFileName } from "../src/main/paths";
 import type { FileInfo } from "../src/main/types";
 
 let tmp: string;
@@ -125,5 +127,62 @@ describe("resolveCollision", () => {
     await fs.writeFile(path.join(dir, "a.txt"), "1");
     expect(await resolveCollision(dir, "a.txt", "keep")).toBeNull();
     expect(await resolveCollision(dir, "a.txt", "overwrite")).toBe(path.join(dir, "a.txt"));
+  });
+});
+
+describe("sanitizeFileName", () => {
+  it("leaves clean names alone", () => {
+    for (const n of ["photo.jpg", ".bashrc", "My Song (live).mp3", "archive.tar.gz", "日本語.txt"]) {
+      expect(sanitizeFileName(n)).toBe(n);
+    }
+  });
+  it("cleans illegal characters, spacing, trailing dots and reserved names", () => {
+    expect(sanitizeFileName('a:b*c?"d<e>f|g.txt')).toBe("a-b-c--d-e-f-g.txt");
+    expect(sanitizeFileName("  two   spaces \t.pdf ")).toBe("two spaces.pdf");
+    expect(sanitizeFileName("report. .docx")).toBe("report.docx");
+    expect(sanitizeFileName("ends with dot...")).toBe("ends with dot");
+    expect(sanitizeFileName("CON.txt")).toBe("CON_.txt");
+    expect(sanitizeFileName("nul")).toBe("nul_");
+    expect(sanitizeFileName("...")).toBe("file");
+    expect(sanitizeFileName("..txt")).toBe("file.txt");
+    expect(sanitizeFileName("bell\x07.txt")).toBe("bell-.txt");
+  });
+  it("caps length but keeps the extension", () => {
+    const out = sanitizeFileName("😀".repeat(300) + ".jpeg");
+    expect(out.endsWith(".jpeg")).toBe(true);
+    expect(Array.from(out)).toHaveLength(200);
+  });
+});
+
+describe("organize with sanitizeNames", () => {
+  it("cleans names on the way, previews them as renames, and undo restores the original", async () => {
+    await setup();
+    const src = path.join(tmp, "src"), dest = path.join(tmp, "out");
+    await fs.mkdir(src);
+    const dirty = "  bad  name. .txt";
+    await fs.writeFile(path.join(src, dirty), "x");
+    await fs.writeFile(path.join(src, "ok.txt"), "y");
+    const plan = [{ dest, files: [fi(src, dirty), fi(src, "ok.txt")] }];
+
+    const preview = await previewPlan(plan, { move: true, sameName: "suffix", sanitizeNames: true });
+    expect(preview.map((e) => [e.action, e.target && path.basename(e.target)])).toEqual([
+      ["rename", "bad name.txt"], ["move", "ok.txt"],
+    ]);
+
+    const res = await organize(src, plan, { move: true, sameName: "suffix", historyDir, sanitizeNames: true });
+    expect(res.organized).toBe(2);
+    expect((await fs.readdir(dest)).sort()).toEqual(["bad name.txt", "ok.txt"]);
+
+    await undoHistoryFile(res.historyFile);
+    expect((await fs.readdir(src)).sort()).toEqual([dirty, "ok.txt"].sort());
+  });
+
+  it("keeps names as they are when the option is off", async () => {
+    await setup();
+    const src = path.join(tmp, "src"), dest = path.join(tmp, "out");
+    await fs.mkdir(src);
+    await fs.writeFile(path.join(src, "a  b.txt"), "x");
+    await organize(src, [{ dest, files: [fi(src, "a  b.txt")] }], { move: true, sameName: "suffix", historyDir });
+    expect(await fs.readdir(dest)).toEqual(["a  b.txt"]);
   });
 });

@@ -14,18 +14,24 @@ export interface ParsedHistory {
   ops: HistoryOp[];
   dirs: string[]; // dirs created by the organize run (DIRS line)
   undone: Set<string>; // dest paths already reverted
+  removedDirs: string[]; // source folders the run deleted after emptying them (REMOVED lines)
 }
 
 export function parseHistory(content: string): ParsedHistory {
   const ops: HistoryOp[] = [];
   const dirs: string[] = [];
   const undone = new Set<string>();
+  const removedDirs: string[] = [];
 
   for (const line of content.split("\n")) {
     const t = line.trim();
     if (!t || t.startsWith("#")) continue;
     if (t.startsWith("DIRS - ")) {
       for (const d of t.slice(7).split("|")) if (d) dirs.push(d);
+      continue;
+    }
+    if (t.startsWith(`${OP.removedDir} - `)) {
+      removedDirs.push(t.slice(OP.removedDir.length + 3));
       continue;
     }
     const sp = t.indexOf(" - ");
@@ -48,7 +54,7 @@ export function parseHistory(content: string): ParsedHistory {
       }
     }
   }
-  return { ops, dirs, undone };
+  return { ops, dirs, undone, removedDirs };
 }
 
 export async function readHistoryFile(file: string): Promise<ParsedHistory> {
@@ -76,6 +82,9 @@ export async function undoHistoryFile(
   const done = new Set<string>(); // dest paths already handled
   const ops = parsed.ops.filter((o) => o.kind === OP.moved || o.kind === OP.copied || o.kind === OP.replaced);
   let seen = 0;
+
+  // folders the run deleted come back first, even ones that only held other folders
+  for (const dir of parsed.removedDirs) await fs.mkdir(dir, { recursive: true }).catch(() => undefined);
 
   for (const op of [...ops].reverse()) {
     onProgress?.(++seen, ops.length);

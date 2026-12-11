@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { FileInfo, OrganizeResult, SameName } from "./types";
 import { sanitizeSegment } from "./rules";
+import { sanitizeFileName } from "./paths";
 
 export interface OrganizePlan {
   dest: string; // absolute destination folder
@@ -13,6 +14,8 @@ export interface OrganizeOptions {
   move: boolean;
   sameName: SameName;
   historyDir: string; // appData/<app>/history root
+  sanitizeNames?: boolean; // clean file names on the way (sanitizeFileName)
+  removeEmptyDirs?: boolean; // move only: delete source subfolders left empty (never srcDir itself)
   onProgress?: (done: number, total: number) => void;
   shouldStop?: () => boolean; // cancel: stop before the next file (the log stays complete)
 }
@@ -26,6 +29,7 @@ export const OP = {
   failed: "FAILED",
   skipped: "SKIPPED",
   undone: "UNDONE",
+  removedDir: "REMOVED", // REMOVED - <dir>: a source folder this run emptied, then deleted
 } as const;
 
 /** Folder holding a source dir's run logs: leaf name plus a hash of the full path,
@@ -145,6 +149,12 @@ export async function copyFile(src: string, target: string): Promise<void> {
   await copyInto(src, target);
 }
 
+/** The name a file gets at its destination. */
+export function targetName(srcPath: string, sanitize = false): string {
+  const name = path.basename(srcPath);
+  return sanitize ? sanitizeFileName(name) : name;
+}
+
 const samePath = (a: string, b: string) =>
   process.platform === "win32" || process.platform === "darwin"
     ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() // case-insensitive by default
@@ -163,11 +173,12 @@ export interface PlaceResult {
  * - collisions that appear while we work (another writer) are retried, never clobbered.
  */
 export async function placeFile(
-  srcPath: string, destDir: string, opts: { move: boolean; sameName: SameName; backupDir: string }
+  srcPath: string, destDir: string,
+  opts: { move: boolean; sameName: SameName; backupDir: string; sanitizeNames?: boolean }
 ): Promise<PlaceResult> {
   if (samePath(path.dirname(srcPath), destDir)) return { status: "in-place" };
   await fs.mkdir(destDir, { recursive: true });
-  const name = path.basename(srcPath);
+  const name = targetName(srcPath, opts.sanitizeNames);
   for (let attempt = 0; attempt < 20; attempt++) {
     let target = await resolveCollision(destDir, name, opts.sameName);
     if (target === null) return { status: "skipped" };
@@ -198,7 +209,8 @@ export async function organize(srcDir: string, plan: OrganizePlan[], opts: Organ
   const historyFile = await createHistoryFile(srcDir, opts.historyDir, `# organize - ${srcDir} - ${opts.move ? "move" : "copy"}\n`);
   const backupDir = historyFile.replace(/\.txt$/, ".replaced");
 
-  const result: OrganizeResult = { organized: 0, copied: 0, skipped: 0, unchanged: 0, failed: [], historyFile };
+  const result: OrganizeResult = { organized: 0, copied: 0, skipped: 0, unchanged: 0, failed: [], removedDirs: [], historyFile };
+  const vacated = new Set<string>(); // source folders a file was moved out of
   const createdDirs = new Set<string>();
   const verb = opts.move ? OP.moved : OP.copied;
   const total = plan.reduce((n, group) => n + (group.dest ? group.files.length : 0), 0);
@@ -221,7 +233,9 @@ export async function organize(srcDir: string, plan: OrganizePlan[], opts: Organ
           createdDirs.add(probe);
           probe = path.dirname(probe);
         }
-        const res = await placeFile(f.path, group.dest, { move: opts.move, sameName: opts.sameName, backupDir });
+        const res = await placeFile(f.path, group.dest, {
+          move: opts.move, sameName: opts.sameName, backupDir, sanitizeNames: opts.sanitizeNames,
+        });
         if (res.status === "in-place") {
           result.unchanged++;
         } else if (res.status === "skipped") {
@@ -230,6 +244,7 @@ export async function organize(srcDir: string, plan: OrganizePlan[], opts: Organ
         } else {
           if (res.backup) await fs.appendFile(historyFile, `${OP.replaced} - ${res.target} -> ${res.backup}\n`);
           await fs.appendFile(historyFile, `${verb} - ${f.path} -> ${res.target}\n`);
+          if (opts.move) vacated.add(path.dirname(f.path));
           if (opts.move) result.organized++;
           else result.copied++;
         }
@@ -246,19 +261,49 @@ export async function organize(srcDir: string, plan: OrganizePlan[], opts: Organ
     }
   }
 
+  if (opts.move && opts.removeEmptyDirs) {
+    for (const dir of await removeVacatedDirs(srcDir, vacated)) {
+      await fs.appendFile(historyFile, `${OP.removedDir} - ${dir}\n`);
+      result.removedDirs.push(dir);
+    }
+  }
+
   await fs.appendFile(historyFile, `DIRS - ${[...createdDirs].join("|")}\n`);
   return result;
+}
+
+/** Delete the folders under `srcDir` that moving files out of left empty, and parents
+ *  that became empty in turn. Deepest first, rmdir only (a non-empty folder stays put),
+ *  never `srcDir` itself or anything outside it. Returns the folders removed. */
+export async function removeVacatedDirs(srcDir: string, vacated: Iterable<string>): Promise<string[]> {
+  const root = path.resolve(srcDir);
+  const candidates = new Set<string>();
+  for (const d of vacated) {
+    for (let p = path.resolve(d); p.startsWith(root + path.sep); p = path.dirname(p)) candidates.add(p);
+  }
+  const removed: string[] = [];
+  for (const dir of [...candidates].sort((a, b) => b.length - a.length)) {
+    try {
+      await fs.rmdir(dir); // ENOTEMPTY / ENOENT / EACCES → left alone
+      removed.push(dir);
+    } catch {
+      /* not empty, gone or locked: keep it */
+    }
+  }
+  return removed;
 }
 
 /** Organize a single file (auto-organize path). Appends to an auto history file. */
 export async function organizeSingle(
   f: FileInfo,
   destDir: string,
-  opts: { move: boolean; sameName: SameName; historyFile: string }
+  opts: { move: boolean; sameName: SameName; historyFile: string; sanitizeNames?: boolean }
 ): Promise<{ ok: boolean; target?: string; error?: string }> {
   try {
     const backupDir = opts.historyFile.replace(/\.txt$/, ".replaced");
-    const res = await placeFile(f.path, destDir, { move: opts.move, sameName: opts.sameName, backupDir });
+    const res = await placeFile(f.path, destDir, {
+      move: opts.move, sameName: opts.sameName, backupDir, sanitizeNames: opts.sanitizeNames,
+    });
     if (res.status === "in-place") return { ok: false, error: "already in destination" };
     if (res.status === "skipped") return { ok: false, error: "exists (keep policy)" };
     if (res.backup) await fs.appendFile(opts.historyFile, `${OP.replaced} - ${res.target} -> ${res.backup}\n`);
@@ -277,7 +322,9 @@ export interface PreviewEntry {
 
 /** Dry run of `organize`: what would happen to each file, without touching anything.
  *  Name clashes inside the batch itself (two "a.txt" into one folder) are accounted for. */
-export async function previewPlan(plan: OrganizePlan[], opts: { move: boolean; sameName: SameName }): Promise<PreviewEntry[]> {
+export async function previewPlan(
+  plan: OrganizePlan[], opts: { move: boolean; sameName: SameName; sanitizeNames?: boolean }
+): Promise<PreviewEntry[]> {
   const out: PreviewEntry[] = [];
   const claimed = new Set<string>(); // targets taken earlier in this batch
   const taken = async (p: string) => claimed.has(path.resolve(p)) || (await exists(p));
@@ -288,9 +335,9 @@ export async function previewPlan(plan: OrganizePlan[], opts: { move: boolean; s
         out.push({ path: f.path, action: "in-place" });
         continue;
       }
-      const name = path.basename(f.path);
+      const name = targetName(f.path, opts.sanitizeNames);
       let target = path.join(group.dest, name);
-      let action: PreviewEntry["action"] = opts.move ? "move" : "copy";
+      let action: PreviewEntry["action"] = name !== path.basename(f.path) ? "rename" : opts.move ? "move" : "copy";
       if (await taken(target)) {
         if (opts.sameName === "keep") {
           out.push({ path: f.path, action: "skip", target });

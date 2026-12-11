@@ -38,6 +38,8 @@ export interface AppSettings {
   telemetry: boolean;
   googleBooksKey: string; // optional Google Books API key: adds that catalog to "By ebook genre"
   onlineLookup: boolean; // ebook grouping may query Open Library / Google Books (PRI-2: off by default)
+  sanitizeNames: boolean; // clean file names (illegal characters, trailing dots, reserved names) when organizing
+  removeEmptyDirs: boolean; // after a move, delete source subfolders the run left empty (off by default)
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -51,6 +53,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   telemetry: false,
   googleBooksKey: "",
   onlineLookup: false,
+  removeEmptyDirs: false,
+  sanitizeNames: false,
 };
 
 export interface OrganizeResult {
@@ -61,6 +65,7 @@ export interface OrganizeResult {
   cancelled?: boolean; // stopped early by the user
 
   failed: { path: string; error: string }[];
+  removedDirs: string[]; // source subfolders this run emptied and deleted (removeEmptyDirs)
   historyFile: string;
 }
 
