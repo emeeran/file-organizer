@@ -9,7 +9,7 @@ Unchecked = intentionally not done in round 1 (noted why). ✦ = milestone exit 
 
 - [x] T0.1 Init repo: Electron + TypeScript + esbuild, vitest, electron-builder; CI skeleton [§10]
 - [x] T0.2 Hardened window shell: contextIsolation, sandboxed preload + typed contextBridge, strict CSP, no nodeIntegration/webview [SEC-1, SEC-2] (fuses → T4.12)
-- [ ] T0.3 eslint `no-global-scope` rule in main/ renderer boundaries [§10] — CI (tsc+build+test on 3 OSes) done; linter rule pending
+- [x] T0.3 eslint boundary rules (renderer ↛ Node/Electron/engines; engines ↛ Electron/UI) in `eslint.config.mjs`, run in CI [§10]
 
 ## M1 — Core loop
 
@@ -82,12 +82,55 @@ Unchecked = intentionally not done in round 1 (noted why). ✦ = milestone exit 
 
 ---
 
-## M5 — Tauri 2 + Rust rebuild (0.3.x)
+## M5 — Tauri 2 + Rust rebuild (0.3.x) — FROZEN 2026-12-09
+
+Frozen: Electron is the supported build; see `src-tauri/FROZEN.md`. Open items below are won't-do while frozen.
 
 - [x] T5.4 Rust backend: scan, groups, rules, organize/undo/history, content, exif/tags, ebook catalogs, auto watchers, telemetry, settings — 25 Rust unit tests
 - [x] T5.5 Shared renderer: `src/tauri/bridge.ts` exposes the same `window.organizer` API over `invoke`/`listen`; `npm run ui` → `dist-ui/`
 - [x] T5.6 Shell parity: tray (Open/Quit), single-instance, two-step close handshake, autostart, native folder picker, drag-and-drop paths, progress events
 - [x] T5.7 Package: `npm run dist:tauri` → `File Organizer_<version>_amd64.deb` (3.35 MB, ~7.8 MB installed) — poppler-utils + webkit2gtk deps (0.3.1/0.3.2: clean rebuilds, smoke-tested 19/19)
 - [x] T5.8 Smoke test of the built deb under Xvfb: start screen, scan, type/ebook grouping, organize, undo, history, settings, autostart, auto-organize watcher, single-instance (private D-Bus), window close — committed as `tests/tauri-smoke/smoke.mjs` (xtool + OCR-driven, 19 checks). Found + fixed: the auto dialog dropped each rule's conditions (`rules: []`) and its id on save, so rules saved from the UI could never match a file — `collectAutoRules` now preserves both (renderer shared by both builds)
-- [ ] T5.9 Tray menu verification on a real desktop session (single-instance IS now covered by the smoke test via a private D-Bus session; Xvfb has no tray host)
-- [ ] T5.10 macOS/Windows Tauri targets need the same assets/icons and a real-machine exiftool run
+- [ ] ~~T5.9~~ (frozen) Tray menu verification on a real desktop session (single-instance IS now covered by the smoke test via a private D-Bus session; Xvfb has no tray host)
+- [ ] ~~T5.10~~ (frozen) macOS/Windows Tauri targets need the same assets/icons and a real-machine exiftool run
+
+## M6 — Review fixes (Electron; from the 2026-12-09 code review)
+
+Electron-only now that Tauri is frozen. Regression tests: `tests/safety.test.ts` (data safety, rules, auto), `tests/ebook.test.ts` (opt-in lookups, oversized EPUB chapter), e2e (preview/confirm/undo flow).
+Notes: the main process now keeps the last scan and the renderer sends file *paths* (grouping, plans);
+overwrite backups live next to each run log as `<log>.replaced/`; history folders are `<leaf>-<hash>` (old per-leaf logs still listed when their header names this folder).
+
+Data safety
+- [x] T6.1 Metadata path traversal: sanitize every segment of audio/tag group keys; `destFor`/`joinDest` must not keep `..` or treat metadata keys as absolute; main rejects destinations outside srcDir unless rule-set (`renderer.ts` destFor/joinDest, `exif.ts` audioGroup, `tags.ts`)
+- [x] T6.2 Undo overwrites a newer file at the original path — check `src` is free, else restore with a suffix (`history.ts` undo)
+- [x] T6.3 Re-running a recursive organize renames files already in their destination (`x (1).jpg`) — skip when dest dir is the file's own dir (`organize.ts`)
+- [x] T6.4 Overwrite policy is unrecoverable — trash/back up the replaced file and log it so undo can restore (FR-11.4)
+- [x] T6.5 Undo across drives fails (plain `rename`) — reuse the cross-device move helper (`history.ts`)
+- [x] T6.6 History keyed by folder basename + 1 s timestamps — key by full-path hash, ms timestamps, exclusive create (`organize.ts`)
+- [x] T6.7 Absolute rule destinations become relative (`/mnt/usb/x` → `<src>/mnt/usb/x`, `C:/x` → `C-/x`) — preserve root/drive in `expandTemplate` (`rules.ts`)
+- [x] T6.8 Unreadable files (encrypted PDF etc.) satisfy `not-contains` — tri-state extraction result (`extract.ts`, `rules.ts`)
+- [x] T6.9 Auto-organize: wait for size/mtime to settle; ignore `.crdownload/.partial/.!qB/.aria2/.opdownload`; serialize events to avoid same-name overwrite races (`auto.ts`)
+- [x] T6.10 Main trusts renderer paths: `history:delete` unlinks any path; validate IPC payloads, resolve history ids under historyRoot (`main.ts`)
+- [x] T6.11 Undo can rmdir a destination folder that existed before the run (`organize.ts` created-dirs)
+- [x] T6.12 Copy fallback loses mtime and can leave partial files — temp name + utimes + rename (`organize.ts`)
+
+Broken behaviour
+- [x] T6.13 Auto rules created in the UI have no conditions and never match — add a condition editor (or reuse global rules); fix misleading status line
+- [x] T6.14 Settings writes clobber each other (stale `state.settings`; can re-enable telemetry) (`renderer.ts` settings dialog)
+- [x] T6.15 `readTags` rejects on Linux when `getfattr` is present (non-zero exit for untagged files) (`tags.ts`)
+- [x] T6.16 Regex rule values lowercased and split on `,`/`|` (`\D`→`\d`, `{1,3}` broken) (`rules.ts` splitMulti)
+- [x] T6.17 Rule editor: deleted rows reappear, Cancel doesn't revert, ids by row index
+- [x] T6.18 Errors swallowed: organize/undo/regroup have no try/catch; scan errors dropped; openDir errors shown in hidden element
+- [x] T6.19 Auto-organize sets `type: ""` (use `typeForExt`); `startsWith` dest guard matches `/x/Sorted2` (`auto.ts`)
+- [x] T6.20 EPUB metadata lost when a chapter inflates past 1 MB (`ebook.ts` zipText)
+- [x] T6.21 Clear history / delete entry have no confirmation; overwrite policy has no warning
+
+Privacy
+- [x] T6.22 Ebook online lookups send filename-derived titles/authors of every PDF with no opt-in — add "Look up books online" (default off) + only book-like PDFs (PRI-2)
+- [x] T6.23 Telemetry label says "Share" though nothing is sent; settings.json type-checking
+
+Performance / UX
+- [x] T6.24 Precompile regexes per rule set; AND-mode short-circuit before expensive content checks (`rules.ts`)
+- [x] T6.25 Virtualize file list; stop sending full FileInfo[] over IPC per regroup; cancel for long operations
+- [x] T6.26 Preview dialog showing per-file renames/collisions/skips before organize
+- [x] T6.27 CI: run e2e (Electron binary + xvfb on Linux), lint (T0.3), `npm ci`, `npm audit`

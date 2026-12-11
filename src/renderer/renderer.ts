@@ -3,34 +3,76 @@
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const api = window.organizer;
 
-interface FileInfo {
-  path: string; dir: string; name: string; ext: string; type: string;
-  size: number; mtime: number; ctime: number; atime: number; isDir: boolean;
-}
 interface Rule { id: string; field: string; condition: string; value: string; dest: string; on: boolean }
 interface RuleCfg { version: 1; combine: "or" | "and"; dirsFromRules: boolean; rules: Rule[] }
+interface AutoRule { id: string; src: string; dest: string; on: boolean; rules: Rule[] }
 interface Settings {
   move: boolean; recursive: boolean; sameName: "suffix" | "keep" | "overwrite";
   previewLimit: number; multiLevel: boolean; theme: "light" | "dark" | "system";
-  autostart: boolean; telemetry: boolean;
-  googleBooksKey: string;
+  autostart: boolean; telemetry: boolean; googleBooksKey: string; onlineLookup: boolean;
+  removeEmptyDirs: boolean; sanitizeNames: boolean;
 }
+interface PreviewEntry { path: string; action: "move" | "copy" | "rename" | "replace" | "skip" | "in-place"; target?: string }
 
 const state = {
   dir: "",
   files: [] as FileInfo[],
-  groups: {} as Record<string, FileInfo[]>,
+  byPath: new Map<string, FileInfo>(),
+  groups: {} as Groups,
   mode: "type",
   settings: null as Settings | null,
   rules: null as RuleCfg | null,
   selectedGroup: "",
-  recents: [] as string[],
+  busy: false,
 };
 
 const PALETTE = ["#2f6fed", "#e74c3c", "#27ae60", "#f39c12", "#8e44ad", "#16a085", "#d35400", "#2c3e50", "#c0392b", "#7f8c8d"];
+const ROW_HEIGHT = 24; // file list rows (virtualized)
+
+// apply the last theme before anything renders (no light flash on dark systems)
+applyTheme((localStorage.getItem("theme") as Settings["theme"] | null) ?? "system");
+
+// ---------- status, errors, progress ----------
+
+/** "Error invoking remote method 'scan': Error: EACCES…" → "EACCES…" */
+function message(e: unknown): string {
+  const m = String((e as Error)?.message ?? e);
+  return m.replace(/^Error invoking remote method '[^']+': (?:\w*Error: )?/, "");
+}
+
+function showStatus(text: string, kind: "info" | "error" = "info"): void {
+  const line = $("status-line");
+  line.textContent = text;
+  line.classList.toggle("error", kind === "error");
+}
 
 function clearProgress(): void {
   $("progress-row").hidden = true;
+}
+
+/** Run a user action: one at a time, errors shown instead of swallowed, progress cleared. */
+async function guarded(fn: () => Promise<void>): Promise<void> {
+  if (state.busy) {
+    showStatus("Still working on the previous step — wait for it to finish or press Cancel.");
+    return;
+  }
+  state.busy = true;
+  document.body.classList.add("busy");
+  try {
+    await fn();
+  } catch (e) {
+    const msg = message(e);
+    showStatus(msg === "Cancelled" ? "Cancelled." : msg, msg === "Cancelled" ? "info" : "error");
+  } finally {
+    state.busy = false;
+    document.body.classList.remove("busy");
+    clearProgress();
+  }
+}
+
+async function saveSettings(patch: Partial<Settings>): Promise<void> {
+  state.settings = { ...state.settings!, ...patch }; // always from the latest values: no stale overwrite
+  await api.setSettings(state.settings);
 }
 
 // ---------- boot ----------
@@ -40,7 +82,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   applyTheme(state.settings.theme);
   state.rules = (await api.getRules()) as RuleCfg;
   api.onClose(() => { void api.confirmClose(); }); // safe two-step close
-  api.onDrop?.((path) => { if (path) void openDir(path); });
+  api.onDrop?.((path) => { if (path) void guarded(() => openDir(path)); });
   api.onProgress((p) => {
     $("progress-row").hidden = false;
     $("progress-text").textContent = p.total ? `${p.label}… ${p.done}/${p.total}` : `${p.label}… ${p.done}`;
@@ -51,10 +93,17 @@ window.addEventListener("DOMContentLoaded", async () => {
       bar.value = p.done;
     }
   });
+  api.onAutoEvent?.((ev) => {
+    const name = ev.file?.split(/[\\/]/).pop() ?? "";
+    if (ev.type === "stopped") showStatus(`Auto organize stopped: ${ev.error ?? "watch folder unavailable"}`, "error");
+    else if (ev.error) showStatus(`Auto organize could not file ${name}: ${ev.error}`, "error");
+    else showStatus(`Auto organized ${name}.`);
+  });
 
   wireToolbar();
   wireDragDrop();
   wireGutters();
+  wireFileList();
   await renderStart();
 });
 
@@ -66,7 +115,7 @@ function wireDragDrop(): void {
     const file = e.dataTransfer?.files?.[0];
     if (!file) return;
     const p = api.pathForFile(file);
-    if (p) void openDir(p);
+    if (p) void guarded(() => openDir(p));
   });
 }
 
@@ -76,11 +125,25 @@ function wireToolbar(): void {
     const order: Settings["theme"][] = ["system", "light", "dark"];
     const next = order[(order.indexOf(state.settings!.theme) + 1) % order.length];
     applyTheme(next);
-    await api.setSettings({ ...state.settings!, theme: next });
+    await saveSettings({ theme: next });
   });
+  $("btn-cancel").addEventListener("click", () => void api.cancel());
 }
 
 // ---------- start screen ----------
+
+function recents(): string[] {
+  try {
+    const r = JSON.parse(localStorage.getItem("recents") ?? "[]");
+    return Array.isArray(r) ? r.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function rememberRecent(dir: string): void {
+  localStorage.setItem("recents", JSON.stringify([dir, ...recents().filter((d) => d !== dir)].slice(0, 8)));
+}
 
 async function renderStart(): Promise<void> {
   document.body.dataset.screen = "start";
@@ -93,91 +156,107 @@ async function renderStart(): Promise<void> {
   for (const [label, dir] of Object.entries(quick)) {
     const b = document.createElement("button");
     b.textContent = label[0].toUpperCase() + label.slice(1);
-    b.addEventListener("click", () => void openDir(dir));
+    b.addEventListener("click", () => void guarded(() => openDir(dir)));
     grid.appendChild(b);
   }
 
   const list = $("recent-dirs");
   list.replaceChildren();
-  for (const dir of state.recents.slice(0, 8)) {
+  for (const dir of recents()) {
     const li = document.createElement("li");
-    li.textContent = dir;
-    li.addEventListener("click", () => void openDir(dir));
+    const b = document.createElement("button");
+    b.className = "link";
+    b.textContent = dir;
+    b.addEventListener("click", () => void guarded(() => openDir(dir)));
+    li.appendChild(b);
     list.appendChild(li);
   }
+  $("recent-heading").hidden = list.childElementCount === 0;
 
   $("btn-pick").onclick = async () => {
     const dir = (await api.pickFolder()) as string | null;
-    if (dir) void openDir(dir);
+    if (dir) void guarded(() => openDir(dir));
+  };
+  ($("path-input") as HTMLInputElement).onkeydown = (e) => {
+    const v = (e.target as HTMLInputElement).value.trim();
+    if (e.key === "Enter" && v) void guarded(() => openDir(v));
   };
 }
 
 async function openDir(dir: string): Promise<void> {
+  const onStart = document.body.dataset.screen === "start";
+  let res: { files: FileInfo[]; dirs: FileInfo[]; errors: { path: string; error: string }[] };
   try {
-    const res = (await api.scan(dir, state.settings?.recursive ?? false)) as {
-      files: FileInfo[]; dirs: FileInfo[]; errors: { path: string; error: string }[];
-    };
-    state.dir = dir;
-    state.files = res.files;
-    if (!state.recents.includes(dir)) state.recents.unshift(dir);
-    document.body.dataset.screen = "app";
-    $("start-screen").hidden = true;
-    $("app-screen").hidden = false;
-    $("current-dir").textContent = dir;
-    ($("toggle-recursive") as HTMLInputElement).checked = state.settings?.recursive ?? false;
-    await rebuildGroups();
+    res = (await api.scan(dir, state.settings?.recursive ?? false)) as typeof res;
   } catch (e) {
     clearProgress();
+    if (!onStart) throw e; // app screen: the status line shows it
     const err = $("start-error");
-    err.textContent = `Cannot open folder: ${(e as Error).message}`;
+    err.textContent = `Cannot open folder: ${message(e)}`;
     err.hidden = false;
+    return;
   }
+  $("start-error").hidden = true;
+  state.dir = dir;
+  state.files = res.files;
+  state.byPath = new Map(res.files.map((f) => [f.path, f]));
+  rememberRecent(dir);
+  document.body.dataset.screen = "app";
+  $("start-screen").hidden = true;
+  $("app-screen").hidden = false;
+  $("current-dir").textContent = dir;
+  ($("toggle-recursive") as HTMLInputElement).checked = state.settings?.recursive ?? false;
+  if (res.errors.length) {
+    showStatus(`${res.errors.length} item(s) could not be read, e.g. ${res.errors[0].path}: ${res.errors[0].error}`, "error");
+  }
+  await rebuildGroups();
 }
 
 // ---------- grouping + preview ----------
 
-($("group-mode") as HTMLSelectElement).addEventListener("change", () => void rebuildGroups());
+const regroup = () => void guarded(rebuildGroups);
+($("group-mode") as HTMLSelectElement).addEventListener("change", regroup);
+($("photo-mode") as HTMLSelectElement).addEventListener("change", regroup);
+($("audio-mode") as HTMLSelectElement).addEventListener("change", regroup);
+($("ebook-mode") as HTMLSelectElement).addEventListener("change", regroup);
 ($("toggle-recursive") as HTMLInputElement).addEventListener("change", (e) => {
-  state.settings!.recursive = (e.target as HTMLInputElement).checked;
-  void api.setSettings(state.settings);
-  void openDir(state.dir);
+  const recursive = (e.target as HTMLInputElement).checked;
+  void guarded(async () => {
+    await saveSettings({ recursive });
+    await openDir(state.dir);
+  });
 });
-($("photo-mode") as HTMLSelectElement).addEventListener("change", () => void rebuildGroups());
-($("ebook-mode") as HTMLSelectElement).addEventListener("change", () => void rebuildGroups());
 
 async function rebuildGroups(): Promise<void> {
   const mode = ($("group-mode") as HTMLSelectElement).value;
   state.mode = mode;
   $("photo-mode").hidden = mode !== "photo";
+  $("audio-mode").hidden = mode !== "audio";
   $("ebook-mode").hidden = mode !== "ebook";
+  const sub = (id: string) => ($(id) as HTMLSelectElement).value;
 
+  let groups: Groups;
   if (mode === "rules") {
-    const res = (await api.matchRules(state.files, state.rules)) as {
-      matched: Record<string, { ruleId: string; dest: string }>; unmatched: FileInfo[];
+    const res = (await api.matchRules(state.rules)) as {
+      matched: Record<string, { ruleId: string; dest: string }>; unmatched: string[];
     };
-    const groups: Record<string, FileInfo[]> = {};
-    const byPath = new Map(state.files.map((f) => [f.path, f]));
-    for (const [p, m] of Object.entries(res.matched)) {
-      const key = m.dest || "(no destination)";
-      (groups[key] ??= []).push(byPath.get(p)!);
-    }
+    groups = {};
+    for (const [p, m] of Object.entries(res.matched)) (groups[m.dest || "(no destination)"] ??= []).push(p);
     if (res.unmatched.length) groups["(no match)"] = res.unmatched;
-    state.groups = groups;
-  } else if (mode === "photo") {
-    state.groups = (await api.photoGroup(($("photo-mode") as HTMLSelectElement).value, state.files)) as Record<string, FileInfo[]>;
-  } else if (mode === "audio") {
-    state.groups = (await api.audioGroup("artist-album", state.files)) as Record<string, FileInfo[]>;
-  } else if (mode === "ebook") {
-    state.groups = (await api.ebookGroup(($("ebook-mode") as HTMLSelectElement).value, state.files)) as Record<string, FileInfo[]>;
-  } else if (mode === "tags") {
-    state.groups = (await api.tagsGroup(state.files)) as Record<string, FileInfo[]>;
-  } else if (mode === "content") {
-    state.groups = (await api.contentGroup(state.files)) as Record<string, FileInfo[]>;
-  } else {
-    state.groups = (await api.group(mode, state.files)) as Record<string, FileInfo[]>;
+  } else if (mode === "photo") groups = await api.photoGroup(sub("photo-mode"));
+  else if (mode === "audio") groups = await api.audioGroup(sub("audio-mode"));
+  else if (mode === "ebook") groups = await api.ebookGroup(sub("ebook-mode"));
+  else if (mode === "tags") groups = await api.tagsGroup();
+  else if (mode === "content") groups = await api.contentGroup();
+  else groups = await api.group(mode);
+
+  state.groups = groups;
+  const keys = Object.keys(groups);
+  if (!keys.includes(state.selectedGroup)) {
+    state.selectedGroup = keys.sort((a, b) => groups[b].length - groups[a].length)[0] ?? "";
   }
-  clearProgress();
   renderChart();
+  renderFileList();
   renderDestPreview();
 }
 
@@ -196,21 +275,27 @@ function renderChart(): void {
     const a0 = angle, a1 = angle + frac * 2 * Math.PI;
     angle = a1;
     if (frac <= 0.0001) return;
-    const large = a1 - a0 > Math.PI ? 1 : 0;
     const arc = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    const x0 = cx + r * Math.cos(a0), y0 = cy + r * Math.sin(a0);
-    const x1 = cx + r * Math.cos(a1), y1 = cy + r * Math.sin(a1);
-    const xi = cx + (r - width) * Math.cos(a1), yi = cy + (r - width) * Math.sin(a1);
-    const xj = cx + (r - width) * Math.cos(a0), yj = cy + (r - width) * Math.sin(a0);
-    arc.setAttribute("d", `M ${x0} ${y0} A ${r} ${r} 0 ${large} 1 ${x1} ${y1} L ${xi} ${yi} A ${r - width} ${r - width} 0 ${large} 0 ${xj} ${yj} Z`);
+    if (frac >= 0.9999) {
+      // a single group: two half arcs (one arc command cannot draw a full circle)
+      arc.setAttribute("d", `M ${cx} ${cy - r} A ${r} ${r} 0 1 1 ${cx} ${cy + r} A ${r} ${r} 0 1 1 ${cx} ${cy - r} Z M ${cx} ${cy - r + width} A ${r - width} ${r - width} 0 1 0 ${cx} ${cy + r - width} A ${r - width} ${r - width} 0 1 0 ${cx} ${cy - r + width} Z`);
+      arc.setAttribute("fill-rule", "evenodd");
+    } else {
+      const large = a1 - a0 > Math.PI ? 1 : 0;
+      const x0 = cx + r * Math.cos(a0), y0 = cy + r * Math.sin(a0);
+      const x1 = cx + r * Math.cos(a1), y1 = cy + r * Math.sin(a1);
+      const xi = cx + (r - width) * Math.cos(a1), yi = cy + (r - width) * Math.sin(a1);
+      const xj = cx + (r - width) * Math.cos(a0), yj = cy + (r - width) * Math.sin(a0);
+      arc.setAttribute("d", `M ${x0} ${y0} A ${r} ${r} 0 ${large} 1 ${x1} ${y1} L ${xi} ${yi} A ${r - width} ${r - width} 0 ${large} 0 ${xj} ${yj} Z`);
+    }
     arc.setAttribute("fill", CHART_COLORS(i));
-    arc.dataset.group = key;
+    arc.addEventListener("click", () => selectGroup(key));
     svg.appendChild(arc);
   });
   if (entries.length === 0) {
     const t = document.createElementNS("http://www.w3.org/2000/svg", "text");
     t.setAttribute("x", "100"); t.setAttribute("y", "104"); t.setAttribute("text-anchor", "middle");
-    t.setAttribute("fill", "var(--muted)"); t.textContent = "no files";
+    t.setAttribute("class", "chart-empty"); t.textContent = "no files";
     svg.appendChild(t);
   }
 
@@ -219,6 +304,9 @@ function renderChart(): void {
   entries.forEach(([key, files], i) => {
     const li = document.createElement("li");
     li.className = state.selectedGroup === key ? "active" : "";
+    li.tabIndex = 0;
+    li.setAttribute("role", "button");
+    li.setAttribute("aria-pressed", String(state.selectedGroup === key));
     const name = document.createElement("span");
     const sw = document.createElement("span");
     sw.className = "swatch";
@@ -227,56 +315,72 @@ function renderChart(): void {
     const count = document.createElement("span");
     count.textContent = String(files.length);
     li.append(name, count);
-    const open = () => { state.selectedGroup = key; renderFileList(); renderChart(); };
-    li.addEventListener("click", open);
-    arcBind(key, open);
+    li.addEventListener("click", () => selectGroup(key));
+    li.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        selectGroup(key);
+      }
+    });
     legend.appendChild(li);
   });
 }
 
-function arcBind(key: string, fn: () => void): void {
-  requestAnimationFrame(() => {
-    const arc = $("chart").querySelector(`[data-group="${cssEscape(key)}"]`);
-    if (arc) arc.addEventListener("click", fn);
-  });
+function selectGroup(key: string): void {
+  state.selectedGroup = key;
+  ($("file-scroll") as HTMLElement).scrollTop = 0;
+  renderFileList();
+  renderChart();
 }
 
-function cssEscape(s: string): string {
-  return s.replace(/["\\]/g, "\\$&");
+// virtualized: only the rows in view are in the DOM, so 50k-file groups stay responsive
+function wireFileList(): void {
+  $("file-scroll").addEventListener("scroll", () => renderFileRows());
+  window.addEventListener("resize", () => renderFileRows());
 }
 
 function renderFileList(): void {
   const files = state.groups[state.selectedGroup] ?? [];
-  $("group-title").textContent = `${state.selectedGroup} (${files.length})`;
+  $("group-title").textContent = state.selectedGroup ? `${state.selectedGroup} (${files.length})` : "No files in this folder";
+  renderFileRows();
+}
+
+function renderFileRows(): void {
+  const paths = state.groups[state.selectedGroup] ?? [];
+  const scroller = $("file-scroll");
   const ul = $("file-list");
+  ul.style.height = `${paths.length * ROW_HEIGHT}px`;
+  const first = Math.max(0, Math.floor(scroller.scrollTop / ROW_HEIGHT) - 10);
+  const last = Math.min(paths.length, first + Math.ceil(scroller.clientHeight / ROW_HEIGHT) + 20);
   ul.replaceChildren();
-  const limit = state.settings?.previewLimit ?? 100;
-  for (const f of files.slice(0, limit)) {
+  for (let i = first; i < last; i++) {
+    const f = state.byPath.get(paths[i]);
     const li = document.createElement("li");
-    li.textContent = f.name + (f.ext ? "." + f.ext : "");
-    li.title = f.path;
+    li.style.top = `${i * ROW_HEIGHT}px`;
+    li.textContent = f ? f.name + (f.ext ? "." + f.ext : "") : paths[i];
+    li.title = paths[i];
     ul.appendChild(li);
   }
-  const more = $("list-more");
-  if (files.length > limit) {
-    more.textContent = `…and ${files.length - limit} more`;
-    more.hidden = false;
-  } else more.hidden = true;
+}
+
+/** Show a destination relative to the folder ("~/pdf") only when it really is inside it. */
+function shortPath(p: string): string {
+  return p === state.dir ? "~" : p.startsWith(state.dir + "/") ? "~" + p.slice(state.dir.length) : p;
+}
+
+function movableGroups(): [string, string[]][] {
+  return Object.entries(state.groups).filter(([k, files]) => files.length > 0 && !k.startsWith("(")); // "(…)" groups never move
 }
 
 function renderDestPreview(): void {
   const ul = $("dest-list");
   ul.replaceChildren();
-  const base = state.dir;
-  const move = ($("mv-move") as HTMLInputElement).checked;
-  const entries = Object.entries(state.groups).filter(([k]) => !k.startsWith("(")); // "(…)" groups are never moved
-  for (const [key, files] of entries) {
-    const dest = destFor(key);
+  for (const [key, files] of movableGroups()) {
     const li = document.createElement("li");
     const label = document.createElement("span");
     label.textContent = `${files.length} → `;
     const b = document.createElement("b");
-    b.textContent = dest.replace(base, "~");
+    b.textContent = shortPath(destFor(key));
     li.append(label, b);
     ul.appendChild(li);
   }
@@ -284,65 +388,105 @@ function renderDestPreview(): void {
   ($("mv-copy") as HTMLInputElement).checked = !(state.settings?.move ?? true);
 }
 
+/** Destination folder for a group key. Only rule destinations may be absolute; every
+ *  other key (from file metadata) is relative to the folder, without "." or ".." steps. */
 function destFor(groupKey: string): string {
   if (groupKey.startsWith("(")) return ""; // unmatched / none
-  if (/^([a-zA-Z]:[\\/]|\/)/.test(groupKey)) return groupKey; // absolute rule dest
-  return joinDest(state.dir, groupKey);
+  if (state.mode === "rules" && /^([a-zA-Z]:[\\/]|[\\/])/.test(groupKey)) return groupKey;
+  const parts = groupKey.split(/[\\/]/).map((s) => s.trim()).filter((s) => s && s !== "." && s !== "..");
+  return [state.dir, ...parts].join("/");
 }
 
-function joinDest(base: string, key: string): string {
-  // multi-segment keys (artist/album, year/month) become nested dirs; each segment sanitized
-  return [base, ...key.split("/").map((s) => s.trim()).filter(Boolean)].join("/");
+$("mv-move")?.addEventListener("change", () => void saveSettings({ move: true }).then(renderDestPreview));
+$("mv-copy")?.addEventListener("change", () => void saveSettings({ move: false }).then(renderDestPreview));
+
+// ---------- organize: per-file preview, then confirm ----------
+
+const ACTION_TEXT: Record<PreviewEntry["action"], string> = {
+  move: "move", copy: "copy", rename: "renamed", replace: "replaces an existing file (old one kept for undo)",
+  skip: "skipped (name taken, keep policy)", "in-place": "already in place",
+};
+
+function currentPlan(): { dest: string; paths: string[] }[] {
+  return movableGroups().map(([k, paths]) => ({ dest: destFor(k), paths }));
 }
 
-$("mv-move")?.addEventListener("change", () => { state.settings!.move = true; void api.setSettings(state.settings); renderDestPreview(); });
-$("mv-copy")?.addEventListener("change", () => { state.settings!.move = false; void api.setSettings(state.settings); renderDestPreview(); });
-
-// ---------- organize ----------
-
-$("btn-organize")?.addEventListener("click", () => {
-  const plan = Object.entries(state.groups)
-    .filter(([k, files]) => files.length > 0 && !k.startsWith("("))
-    .map(([k, files]) => ({ dest: destFor(k), files }));
-  const total = plan.reduce((n, p) => n + p.files.length, 0);
-  if (total === 0) return;
+$("btn-organize")?.addEventListener("click", () => void guarded(async () => {
+  const plan = currentPlan();
+  const total = plan.reduce((n, p) => n + p.paths.length, 0);
+  if (total === 0) {
+    showStatus("Nothing to organize: every file is in a group that stays where it is.");
+    return;
+  }
+  const preview = (await api.previewOrganize(plan)) as PreviewEntry[];
 
   const list = $("confirm-list");
   list.replaceChildren();
   for (const p of plan) {
     const li = document.createElement("li");
     const n = document.createElement("b");
-    n.textContent = `${p.files.length}`;
+    n.textContent = `${p.paths.length}`;
     const path_ = document.createElement("span");
-    path_.textContent = ` → ${p.dest.replace(state.dir, "~")}`;
+    path_.textContent = ` → ${shortPath(p.dest)}`;
     li.append(n, path_);
     list.appendChild(li);
   }
+
+  const counts = new Map<string, number>();
+  for (const e of preview) counts.set(e.action, (counts.get(e.action) ?? 0) + 1);
+  const summary = [...counts].map(([a, n]) => `${n} ${ACTION_TEXT[a as PreviewEntry["action"]]}`).join(", ");
+  $("confirm-summary").textContent = summary;
+  $("confirm-warning").hidden = !counts.get("replace");
+
+  const details = $("confirm-details");
+  details.replaceChildren();
+  const notable = preview.filter((e) => e.action === "rename" || e.action === "replace" || e.action === "skip");
+  for (const e of notable.slice(0, 200)) {
+    const li = document.createElement("li");
+    const name = e.path.split(/[\\/]/).pop()!;
+    li.textContent = e.action === "rename"
+      ? `${name} → ${e.target!.split(/[\\/]/).pop()}`
+      : `${name}: ${ACTION_TEXT[e.action]}`;
+    details.appendChild(li);
+  }
+  if (notable.length > 200) {
+    const li = document.createElement("li");
+    li.textContent = `…and ${notable.length - 200} more`;
+    details.appendChild(li);
+  }
+  $("confirm-details-wrap").hidden = notable.length === 0;
   ($("confirm-dialog") as HTMLDialogElement).showModal();
-});
+}));
 
 $("btn-confirm-cancel")?.addEventListener("click", () => ($("confirm-dialog") as HTMLDialogElement).close());
-$("btn-confirm-go")?.addEventListener("click", async () => {
+$("btn-confirm-go")?.addEventListener("click", () => void guarded(async () => {
   ($("confirm-dialog") as HTMLDialogElement).close();
-  const plan = Object.entries(state.groups)
-    .filter(([k, files]) => files.length > 0 && !k.startsWith("("))
-    .map(([k, files]) => ({ dest: destFor(k), files }));
-  $("status-line").textContent = "Organizing…";
-  const res = (await api.organize(state.dir, plan)) as {
-    organized: number; copied: number; failed: { path: string; error: string }[];
+  showStatus("Organizing…");
+  const res = (await api.organize(currentPlan())) as {
+    organized: number; copied: number; skipped: number; unchanged: number; cancelled?: boolean;
+    removedDirs?: string[];
+    failed: { path: string; error: string }[];
   };
-  clearProgress();
-  $("status-line").textContent =
-    `${res.organized + res.copied} organized (${res.copied} copied)` +
-    (res.failed.length ? `, ${res.failed.length} failed` : "") +
-    ". Undo is available.";
-  await openDir(state.dir); // rescan
-});
+  await openDir(state.dir); // rescan first: the result line is the last thing to appear
+  const extra = [
+    res.unchanged ? `${res.unchanged} already in place` : "",
+    res.skipped ? `${res.skipped} skipped` : "",
+    res.removedDirs?.length ? `${res.removedDirs.length} empty folder(s) removed` : "",
+    res.failed.length ? `${res.failed.length} failed (first: ${res.failed[0].path.split(/[\\/]/).pop()}: ${res.failed[0].error})` : "",
+  ].filter(Boolean).join(", ");
+  showStatus(
+    `${res.cancelled ? "Cancelled after " : ""}${res.organized + res.copied} organized (${res.copied} copied)` +
+      (extra ? `, ${extra}` : "") + ". Undo is available.",
+    res.failed.length ? "error" : "info"
+  );
+}));
 
 // ---------- undo ----------
 
-$("btn-undo")?.addEventListener("click", async () => {
-  const files = (await api.historyList(state.dir)) as string[];
+$("btn-undo")?.addEventListener("click", () => void guarded(renderUndoDialog));
+
+async function renderUndoDialog(): Promise<void> {
+  const files = await api.historyList(state.dir);
   const ul = $("undo-list");
   ul.replaceChildren();
   if (files.length === 0) {
@@ -353,41 +497,61 @@ $("btn-undo")?.addEventListener("click", async () => {
   for (const file of files.slice(0, 20)) {
     const h = (await api.historyRead(file)) as { ops: { kind: string; src: string; dest: string }[]; undone: string[] };
     const moves = h.ops.filter((o) => o.kind === "ORGANIZED" || o.kind === "COPIED");
-    const undoneCount = h.undone.length;
+    const moveDests = new Set(moves.map((m) => m.dest));
+    const undoneCount = h.undone.filter((d) => moveDests.has(d)).length;
     const li = document.createElement("li");
     const label = document.createElement("span");
     label.className = "file";
-    label.textContent = `${file.split("/").pop()} — ${moves.length} ops, ${undoneCount} undone`;
+    label.textContent = `${file.split(/[\\/]/).pop()} — ${moves.length} ops, ${undoneCount} undone`;
     const undoBtn = document.createElement("button");
-    undoBtn.textContent = undoneCount >= moves.length ? "Undo again" : "Undo";
-    undoBtn.disabled = moves.length === 0 || undoneCount >= moves.length;
-    undoBtn.addEventListener("click", async () => {
-      const res = (await api.historyUndo(file)) as { reverted: number; failed: unknown[] };
-      clearProgress();
-      $("status-line").textContent = `Reverted ${res.reverted} files.`;
+    const allUndone = moves.length > 0 && undoneCount >= moves.length;
+    undoBtn.textContent = allUndone ? "Undone" : "Undo";
+    undoBtn.disabled = moves.length === 0 || allUndone;
+    undoBtn.addEventListener("click", () => void guarded(async () => {
+      const res = (await api.historyUndo(file)) as {
+        reverted: number; failed: { path: string; error: string }[]; restoredAs: { path: string; as: string }[];
+      };
       ($("undo-dialog") as HTMLDialogElement).close();
       await openDir(state.dir);
-    });
+      const notes = [
+        res.restoredAs.length ? `${res.restoredAs.length} restored under a new name because the original name was taken` : "",
+        res.failed.length ? `${res.failed.length} could not be reverted (first: ${res.failed[0].error})` : "",
+      ].filter(Boolean).join("; ");
+      showStatus(`Reverted ${res.reverted} files.${notes ? " " + notes + "." : ""}`, res.failed.length ? "error" : "info");
+    }));
+    li.append(label, undoBtn);
+    if (api.historyOpen) {
+      const open = document.createElement("button");
+      open.textContent = "Log";
+      open.title = "Open this run's log in your editor";
+      open.addEventListener("click", () => void api.historyOpen!(file).catch((e) => showStatus(message(e), "error")));
+      li.append(open);
+    }
     const delBtn = document.createElement("button");
     delBtn.textContent = "🗑";
     delBtn.title = "Delete this history entry";
-    delBtn.addEventListener("click", async () => {
+    delBtn.setAttribute("aria-label", "Delete this history entry");
+    delBtn.addEventListener("click", () => void guarded(async () => {
+      if (!confirm("Delete this history entry? This run can no longer be undone.")) return;
       await api.historyDelete(file);
-      ($("undo-dialog") as HTMLDialogElement).close();
-      void ($("btn-undo") as HTMLButtonElement).click();
-    });
-    li.append(label, undoBtn, delBtn);
+      await renderUndoDialog();
+    }));
+    li.append(delBtn);
     ul.appendChild(li);
   }
-  $("btn-undo-clear").onclick = async () => {
+  ($("btn-undo-clear") as HTMLButtonElement).disabled = files.length === 0;
+  $("btn-undo-clear").onclick = () => void guarded(async () => {
+    if (!confirm(`Delete all ${files.length} history entries for this folder? None of these runs can be undone afterwards.`)) return;
     await api.historyClear(state.dir);
     ($("undo-dialog") as HTMLDialogElement).close();
-  };
+    showStatus("History cleared.");
+  });
   $("btn-undo-close").onclick = () => ($("undo-dialog") as HTMLDialogElement).close();
-  ($("undo-dialog") as HTMLDialogElement).showModal();
-});
+  const dlg = $("undo-dialog") as HTMLDialogElement;
+  if (!dlg.open) dlg.showModal();
+}
 
-// ---------- rules dialog ----------
+// ---------- rule editor (shared by the rules and auto dialogs) ----------
 
 function ruleConditionsFor(field: string): string[] {
   switch (field) {
@@ -403,18 +567,52 @@ function ruleConditionsFor(field: string): string[] {
 }
 
 const FIELDS = ["name", "type", "ext", "size", "path", "content", "tag", "photo", "audio", "created", "modified", "accessed"];
+const NO_VALUE = new Set(["today", "yesterday", "this-month", "this-year", "has-gps", "no-gps"]);
 
-function ruleRow(rule: Rule, container: HTMLElement): void {
+/** Why a rule's value can't work, or null. */
+function ruleProblem(r: Rule): string | null {
+  if (!ruleConditionsFor(r.field).includes(r.condition)) return "pick a condition";
+  if (NO_VALUE.has(r.condition)) return null;
+  const v = r.value.trim();
+  if (!v) return "needs a value";
+  if (r.condition === "regex") {
+    try {
+      new RegExp(v);
+    } catch {
+      return "invalid regular expression";
+    }
+  }
+  if (r.field === "size" && !/^\s*[\d.]+\s*([kmgtp]?i?b?)\s*$/i.test(v)) return "size like 10MB";
+  if (["exactly", "before", "after", "taken-before", "taken-after"].includes(r.condition) && !/^\d{4}-\d{2}-\d{2}$/.test(v)) {
+    return "date like 2024-01-31";
+  }
+  if (r.condition === "last-days" && !/^\d+$/.test(v)) return "number of days";
+  return null;
+}
+
+/** One editable rule row bound to `rule` (a draft object: nothing is saved until Save). */
+function ruleRow(rule: Rule, container: HTMLElement, actions: { remove: () => void; move?: (dir: -1 | 1) => void }, destHint: string): void {
   const row = document.createElement("div");
   row.className = "rule-row";
-  const fieldSel = document.createElement("select");
+  const labelled = <T extends HTMLElement>(el: T, label: string): T => {
+    el.setAttribute("aria-label", label);
+    return el;
+  };
+  const fieldSel = labelled(document.createElement("select"), "Field");
   for (const f of FIELDS) {
     const o = document.createElement("option");
     o.value = f; o.textContent = f;
     fieldSel.appendChild(o);
   }
   fieldSel.value = rule.field;
-  const condSel = document.createElement("select");
+  const condSel = labelled(document.createElement("select"), "Condition");
+  const problem = document.createElement("span");
+  problem.className = "rule-problem error";
+  const check = () => {
+    const p = ruleProblem(rule);
+    problem.textContent = p ?? "";
+    row.classList.toggle("invalid", !!p && rule.on);
+  };
   const fill = () => {
     condSel.replaceChildren();
     for (const c of ruleConditionsFor(fieldSel.value)) {
@@ -422,80 +620,102 @@ function ruleRow(rule: Rule, container: HTMLElement): void {
       o.value = c; o.textContent = c;
       condSel.appendChild(o);
     }
+    if (!ruleConditionsFor(fieldSel.value).includes(rule.condition)) rule.condition = condSel.options[0]?.value ?? "";
     condSel.value = rule.condition;
   };
   fill();
-  fieldSel.addEventListener("change", () => { rule.field = fieldSel.value; fill(); rule.condition = condSel.value ?? ""; });
-  condSel.addEventListener("change", () => { rule.condition = condSel.value ?? ""; });
+  fieldSel.addEventListener("change", () => { rule.field = fieldSel.value; fill(); check(); });
+  condSel.addEventListener("change", () => { rule.condition = condSel.value; check(); });
 
-  const value = document.createElement("input");
+  const value = labelled(document.createElement("input"), "Value");
   value.type = "text"; value.placeholder = "value"; value.value = rule.value;
-  value.addEventListener("input", () => { rule.value = value.value; });
+  value.addEventListener("input", () => { rule.value = value.value; check(); });
 
-  const dest = document.createElement("input");
-  dest.type = "text"; dest.placeholder = "dest or template ({year}/{month})"; dest.value = rule.dest;
+  const dest = labelled(document.createElement("input"), "Destination");
+  dest.type = "text"; dest.placeholder = destHint; dest.value = rule.dest;
   dest.addEventListener("input", () => { rule.dest = dest.value; });
 
-  const on = document.createElement("input");
+  const on = labelled(document.createElement("input"), "Enabled");
   on.type = "checkbox"; on.checked = rule.on; on.title = "enabled";
-  on.addEventListener("change", () => { rule.on = on.checked; });
+  on.addEventListener("change", () => { rule.on = on.checked; check(); });
 
-  const del = document.createElement("button");
+  const tools = document.createElement("span");
+  tools.className = "row-tools";
+  if (actions.move) {
+    for (const [dir, glyph, label] of [[-1, "↑", "Move up"], [1, "↓", "Move down"]] as const) {
+      const b = labelled(document.createElement("button"), label);
+      b.textContent = glyph; b.title = label;
+      b.addEventListener("click", () => actions.move!(dir));
+      tools.appendChild(b);
+    }
+  }
+  const del = labelled(document.createElement("button"), "Remove rule");
   del.textContent = "×"; del.title = "remove";
-  del.addEventListener("click", () => row.remove());
+  del.addEventListener("click", actions.remove);
+  tools.appendChild(del);
 
-  row.append(fieldSel, condSel, value, dest, on, del);
+  row.append(fieldSel, condSel, value, dest, on, tools, problem);
   container.appendChild(row);
+  check();
 }
 
-$("btn-rules")?.addEventListener("click", async () => {
+const newRule = (): Rule => ({ id: `r${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, field: "ext", condition: "is", value: "", dest: "", on: true });
+const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+
+// ---------- rules dialog ----------
+
+let rulesDraft: RuleCfg | null = null;
+
+$("btn-rules")?.addEventListener("click", () => void guarded(async () => {
   state.rules = (await api.getRules()) as RuleCfg;
+  rulesDraft = clone(state.rules); // edits stay in the draft until Save; Cancel drops them
+  $("rules-error").hidden = true;
   renderRulesDialog();
   ($("rules-dialog") as HTMLDialogElement).showModal();
-});
+}));
 
 function renderRulesDialog(): void {
-  const cfg = state.rules!;
+  const cfg = rulesDraft!;
   ($("combine-or") as HTMLInputElement).checked = cfg.combine === "or";
   ($("combine-and") as HTMLInputElement).checked = cfg.combine === "and";
   ($("dirs-from-rules") as HTMLInputElement).checked = cfg.dirsFromRules;
   const list = $("rules-list");
   list.replaceChildren();
-  for (const rule of cfg.rules) ruleRow(rule, list);
+  cfg.rules.forEach((rule, i) => ruleRow(rule, list, {
+    remove: () => { cfg.rules.splice(i, 1); renderRulesDialog(); },
+    move: (dir) => {
+      const j = i + dir;
+      if (j < 0 || j >= cfg.rules.length) return;
+      [cfg.rules[i], cfg.rules[j]] = [cfg.rules[j], cfg.rules[i]]; // first match wins: order matters
+      renderRulesDialog();
+    },
+  }, "dest: folder, template ({year}/{month}) or /absolute/path"));
 }
 
+$("combine-or")?.addEventListener("change", () => { rulesDraft!.combine = "or"; });
+$("combine-and")?.addEventListener("change", () => { rulesDraft!.combine = "and"; });
+$("dirs-from-rules")?.addEventListener("change", (e) => { rulesDraft!.dirsFromRules = (e.target as HTMLInputElement).checked; });
+
 $("btn-add-rule")?.addEventListener("click", () => {
-  state.rules!.rules.push({ id: `r${Date.now()}`, field: "ext", condition: "is", value: "", dest: "", on: true });
+  rulesDraft!.rules.push(newRule());
   renderRulesDialog();
 });
 
-$("btn-rules-save")?.addEventListener("click", async () => {
-  const rows = [...document.querySelectorAll("#rules-list .rule-row")];
-  const cfg: RuleCfg = {
-    version: 1,
-    combine: ($("combine-and") as HTMLInputElement).checked ? "and" : "or",
-    dirsFromRules: ($("dirs-from-rules") as HTMLInputElement).checked,
-    rules: rows.map((row, i) => {
-      const [field, cond, value, dest, on] = [...row.querySelectorAll("select, input")];
-      const original = state.rules!.rules[i];
-      return {
-        id: original?.id ?? `r${i}-${Date.now()}`,
-        field: (field as HTMLSelectElement).value,
-        condition: (cond as HTMLSelectElement).value,
-        value: (value as HTMLInputElement).value,
-        dest: (dest as HTMLInputElement).value,
-        on: (on as HTMLInputElement).checked,
-      };
-    }),
-  };
-  await api.setRules(cfg);
-  state.rules = cfg;
+$("btn-rules-save")?.addEventListener("click", () => void guarded(async () => {
+  const bad = rulesDraft!.rules.filter((r) => r.on && ruleProblem(r));
+  if (bad.length) {
+    $("rules-error").textContent = `${bad.length} enabled rule(s) need fixing before saving.`;
+    $("rules-error").hidden = false;
+    return;
+  }
+  await api.setRules(rulesDraft);
+  state.rules = rulesDraft;
   ($("rules-dialog") as HTMLDialogElement).close();
-  if (state.dir) void openDir(state.dir);
-});
+  if (state.dir) await openDir(state.dir);
+}));
 $("btn-rules-cancel")?.addEventListener("click", () => ($("rules-dialog") as HTMLDialogElement).close());
 $("btn-rules-export")?.addEventListener("click", () => {
-  const data = JSON.stringify(state.rules, null, 2);
+  const data = JSON.stringify(rulesDraft, null, 2);
   const blob = new Blob([data], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
@@ -510,135 +730,179 @@ $("btn-rules-import")?.addEventListener("click", () => {
   input.onchange = async () => {
     const file = input.files?.[0];
     if (!file) return;
+    const err = $("rules-error");
     try {
       const cfg = JSON.parse(await file.text()) as RuleCfg;
-      if (cfg.version === 1 && Array.isArray(cfg.rules)) {
-        state.rules = cfg;
-        renderRulesDialog();
-      }
-    } catch { /* invalid file — ignore */ }
+      if (cfg?.version !== 1 || !Array.isArray(cfg.rules)) throw new Error("not a File Organizer rules file");
+      rulesDraft = { version: 1, combine: cfg.combine === "and" ? "and" : "or", dirsFromRules: !!cfg.dirsFromRules, rules: cfg.rules.filter((r) => r && FIELDS.includes(r.field)) };
+      err.hidden = true;
+      renderRulesDialog();
+    } catch (e) {
+      err.textContent = `Import failed: ${message(e)}`;
+      err.hidden = false;
+    }
   };
   input.click();
 });
 
-// ---------- auto rules ----------
+// ---------- auto rules dialog ----------
 
-$("btn-auto")?.addEventListener("click", async () => {
-  const res = (await api.autoGet()) as { rules: { id: string; src: string; dest: string; on: boolean }[]; exifAvailable: boolean };
-  renderAutoList(res.rules);
+let autoDraft: AutoRule[] = [];
+let autoRunning = new Set<string>();
+
+$("btn-auto")?.addEventListener("click", () => void guarded(async () => {
+  const res = (await api.autoGet()) as { rules: AutoRule[]; running?: string[] };
+  autoDraft = clone(res.rules).map((r) => ({ ...r, rules: r.rules ?? [] }));
+  autoRunning = new Set(res.running ?? []);
+  $("auto-error").hidden = true;
+  renderAutoList();
   ($("auto-dialog") as HTMLDialogElement).showModal();
-});
+}));
 
-function renderAutoList(rules: { id: string; src: string; dest: string; on: boolean }[]): void {
+function renderAutoList(errors: Map<string, string> = new Map()): void {
   const list = $("auto-list");
   list.replaceChildren();
-  for (const rule of rules) autoRow(rule, list);
-}
+  autoDraft.forEach((rule, i) => {
+    const card = document.createElement("fieldset");
+    card.className = "auto-card";
+    const legend = document.createElement("legend");
+    legend.textContent = `Watch ${i + 1}` + (autoRunning.has(rule.id) ? " — running" : rule.on ? " — not running" : " — off");
+    card.appendChild(legend);
 
-function autoRow(rule: { id: string; src: string; dest: string; on: boolean; rules?: unknown[] }, container: HTMLElement): void {
-  const row = document.createElement("div");
-  row.className = "auto-row";
-  row.dataset.autoId = rule.id;
-  // the dialog edits src/dest/on only — keep the rule conditions (and id) so saving
-  // a row does not silently erase what the watcher matches on
-  row.dataset.rules = JSON.stringify(rule.rules ?? []);
-  const src = document.createElement("input");
-  src.type = "text"; src.placeholder = "watch folder"; src.value = rule.src;
-  src.addEventListener("input", () => { rule.src = src.value; });
-  const dest = document.createElement("input");
-  dest.type = "text"; dest.placeholder = "destination"; dest.value = rule.dest;
-  dest.addEventListener("input", () => { rule.dest = dest.value; });
-  const on = document.createElement("input");
-  on.type = "checkbox"; on.checked = rule.on; on.title = "enabled";
-  on.addEventListener("change", () => { rule.on = on.checked; });
-  const pick = document.createElement("button");
-  pick.textContent = "…";
-  pick.title = "pick folder";
-  pick.addEventListener("click", async () => {
-    const dir = (await api.pickFolder()) as string | null;
-    if (dir) { rule.src = dir; src.value = dir; }
+    const pathRow = (label: string, value: string, set: (v: string) => void) => {
+      const wrap = document.createElement("label");
+      wrap.className = "auto-path";
+      wrap.append(document.createTextNode(label));
+      const input = document.createElement("input");
+      input.type = "text"; input.value = value;
+      input.addEventListener("input", () => set(input.value));
+      const pick = document.createElement("button");
+      pick.textContent = "…"; pick.title = `Pick ${label.toLowerCase()}`;
+      pick.setAttribute("aria-label", `Pick ${label.toLowerCase()}`);
+      pick.addEventListener("click", async (e) => {
+        e.preventDefault();
+        const dir = (await api.pickFolder()) as string | null;
+        if (dir) { set(dir); input.value = dir; }
+      });
+      wrap.append(input, pick);
+      return wrap;
+    };
+    card.append(
+      pathRow("Watch folder", rule.src, (v) => { rule.src = v; }),
+      pathRow("Destination", rule.dest, (v) => { rule.dest = v; }),
+    );
+
+    const conds = document.createElement("div");
+    const heading = document.createElement("p");
+    heading.className = "muted";
+    heading.textContent = "Organize new files that match any of these (leave a row's destination empty to use the folder above, or give a subfolder/template):";
+    conds.appendChild(heading);
+    rule.rules.forEach((r, j) => ruleRow(r, conds, { remove: () => { rule.rules.splice(j, 1); renderAutoList(); } }, "subfolder (optional)"));
+    const addCond = document.createElement("button");
+    addCond.textContent = "+ Add condition";
+    addCond.addEventListener("click", () => { rule.rules.push(newRule()); renderAutoList(); });
+
+    const footer = document.createElement("div");
+    footer.className = "auto-footer";
+    const onLabel = document.createElement("label");
+    const on = document.createElement("input");
+    on.type = "checkbox"; on.checked = rule.on;
+    on.addEventListener("change", () => { rule.on = on.checked; });
+    onLabel.append(on, document.createTextNode(" Enabled"));
+    const del = document.createElement("button");
+    del.textContent = "Remove watch";
+    del.className = "danger";
+    del.addEventListener("click", () => { autoDraft.splice(i, 1); renderAutoList(); });
+    footer.append(onLabel, addCond, del);
+
+    card.append(conds, footer);
+    const err = errors.get(rule.id);
+    if (err) {
+      const p = document.createElement("p");
+      p.className = "error";
+      p.textContent = `Not running: ${err}`;
+      card.appendChild(p);
+    }
+    list.appendChild(card);
   });
-  const del = document.createElement("button");
-  del.textContent = "×";
-  del.addEventListener("click", () => row.remove());
-  row.append(src, dest, on, pick, del);
-  container.appendChild(row);
 }
 
 $("btn-add-auto")?.addEventListener("click", async () => {
   const dir = (await api.pickFolder()) as string | null;
   if (!dir) return;
-  const rules = collectAutoRules();
-  rules.push({ id: `a${Date.now()}`, src: dir, dest: dir + "/organized", on: true, rules: [] });
-  renderAutoList(rules);
+  autoDraft.push({ id: `a${Date.now()}`, src: dir, dest: `${dir}/Organized`, on: true, rules: [newRule()] });
+  renderAutoList();
 });
 $("btn-auto-cancel")?.addEventListener("click", () => ($("auto-dialog") as HTMLDialogElement).close());
-$("btn-auto-save")?.addEventListener("click", async () => {
-  await api.autoSet(collectAutoRules());
+$("btn-auto-save")?.addEventListener("click", () => void guarded(async () => {
+  const bad = autoDraft.filter((a) => a.on && a.rules.some((r) => r.on && ruleProblem(r)));
+  if (bad.length) {
+    $("auto-error").textContent = "Fix the highlighted conditions before saving.";
+    $("auto-error").hidden = false;
+    return;
+  }
+  const res = (await api.autoSet(autoDraft)) as { errors: { id: string; error: string }[]; running: string[] };
+  autoRunning = new Set(res.running);
+  const enabled = autoDraft.filter((a) => a.on).length;
+  if (res.errors.length) {
+    renderAutoList(new Map(res.errors.map((e) => [e.id, e.error])));
+    $("auto-error").textContent = `${res.errors.length} of ${enabled} enabled watch(es) could not start — see below.`;
+    $("auto-error").hidden = false;
+    return;
+  }
   ($("auto-dialog") as HTMLDialogElement).close();
-  $("status-line").textContent = "Auto rules saved. Matching watchers are running.";
-});
-
-function collectAutoRules(): { id: string; src: string; dest: string; on: boolean; rules: unknown[] }[] {
-  return [...document.querySelectorAll("#auto-list .auto-row")].map((row, i) => {
-    const el = row as HTMLElement;
-    const [src, dest, on] = [...el.querySelectorAll("input")];
-    let rules: unknown[] = [];
-    try { rules = JSON.parse(el.dataset.rules ?? "[]") as unknown[]; } catch { /* corrupted state — start empty */ }
-    return {
-      id: el.dataset.autoId ?? `a${i}-${Date.now()}`,
-      src: (src as HTMLInputElement).value,
-      dest: (dest as HTMLInputElement).value,
-      on: (on as HTMLInputElement).checked,
-      rules,
-    };
-  });
-}
+  showStatus(enabled ? `Auto rules saved. ${res.running.length} watch folder(s) running.` : "Auto rules saved. No watch folders enabled.");
+}));
 
 // ---------- settings ----------
 
-$("btn-settings")?.addEventListener("click", async () => {
+$("btn-settings")?.addEventListener("click", () => void guarded(async () => {
   state.settings = (await api.getSettings()) as Settings;
-  ($("set-theme") as HTMLSelectElement).value = state.settings.theme;
-  ($("set-same-name") as HTMLSelectElement).value = state.settings.sameName;
-  ($("set-move") as HTMLInputElement).checked = state.settings.move;
-  ($("set-multi") as HTMLInputElement).checked = state.settings.multiLevel;
-  ($("set-autostart") as HTMLInputElement).checked = state.settings.autostart;
-  ($("set-preview-limit") as HTMLInputElement).value = String(state.settings.previewLimit);
-  ($("set-telemetry") as HTMLInputElement).checked = state.settings.telemetry;
-  ($("set-google-key") as HTMLInputElement).value = state.settings.googleBooksKey;
+  const s = state.settings;
+  ($("set-theme") as HTMLSelectElement).value = s.theme;
+  ($("set-same-name") as HTMLSelectElement).value = s.sameName;
+  ($("set-move") as HTMLInputElement).checked = s.move;
+  ($("set-remove-empty") as HTMLInputElement).checked = s.removeEmptyDirs;
+  ($("set-sanitize") as HTMLInputElement).checked = s.sanitizeNames;
+  ($("set-autostart") as HTMLInputElement).checked = s.autostart;
+  ($("set-telemetry") as HTMLInputElement).checked = s.telemetry;
+  ($("set-online") as HTMLInputElement).checked = s.onlineLookup;
+  ($("set-google-key") as HTMLInputElement).value = s.googleBooksKey;
+  $("overwrite-note").hidden = s.sameName !== "overwrite";
   ($("settings-dialog") as HTMLDialogElement).showModal();
-});
+}));
 
 $("set-theme")?.addEventListener("change", async (e) => {
   const theme = (e.target as HTMLSelectElement).value as Settings["theme"];
   applyTheme(theme);
-  await api.setSettings({ ...state.settings!, theme });
+  await saveSettings({ theme });
 });
 $("set-same-name")?.addEventListener("change", async (e) => {
-  await api.setSettings({ ...state.settings!, sameName: (e.target as HTMLSelectElement).value as Settings["sameName"] });
+  const sameName = (e.target as HTMLSelectElement).value as Settings["sameName"];
+  $("overwrite-note").hidden = sameName !== "overwrite";
+  await saveSettings({ sameName });
 });
 $("set-move")?.addEventListener("change", async (e) => {
-  await api.setSettings({ ...state.settings!, move: (e.target as HTMLInputElement).checked });
+  await saveSettings({ move: (e.target as HTMLInputElement).checked });
+  renderDestPreview();
 });
-$("set-multi")?.addEventListener("change", async (e) => {
-  await api.setSettings({ ...state.settings!, multiLevel: (e.target as HTMLInputElement).checked });
+$("set-remove-empty")?.addEventListener("change", async (e) => {
+  await saveSettings({ removeEmptyDirs: (e.target as HTMLInputElement).checked });
+});
+$("set-sanitize")?.addEventListener("change", async (e) => {
+  await saveSettings({ sanitizeNames: (e.target as HTMLInputElement).checked });
 });
 $("set-autostart")?.addEventListener("change", async (e) => {
-  await api.setSettings({ ...state.settings!, autostart: (e.target as HTMLInputElement).checked });
-});
-$("set-preview-limit")?.addEventListener("change", async (e) => {
-  const n = parseInt((e.target as HTMLInputElement).value, 10);
-  if (n >= 10) {
-    await api.setSettings({ ...state.settings!, previewLimit: n });
-    renderFileList();
-  }
+  await saveSettings({ autostart: (e.target as HTMLInputElement).checked });
 });
 $("set-telemetry")?.addEventListener("change", async (e) => {
-  await api.telemetrySet((e.target as HTMLInputElement).checked);
+  await saveSettings({ telemetry: (e.target as HTMLInputElement).checked });
+});
+$("set-online")?.addEventListener("change", async (e) => {
+  await saveSettings({ onlineLookup: (e.target as HTMLInputElement).checked });
 });
 $("set-google-key")?.addEventListener("change", async (e) => {
-  await api.setSettings({ ...state.settings!, googleBooksKey: (e.target as HTMLInputElement).value.trim() });
+  await saveSettings({ googleBooksKey: (e.target as HTMLInputElement).value.trim() });
 });
 $("btn-settings-close")?.addEventListener("click", () => ($("settings-dialog") as HTMLDialogElement).close());
 
@@ -646,9 +910,10 @@ $("btn-settings-close")?.addEventListener("click", () => ($("settings-dialog") a
 
 function applyTheme(theme: "light" | "dark" | "system"): void {
   document.documentElement.dataset.theme = theme;
+  localStorage.setItem("theme", theme);
 }
 
-// ---------- resizable gutters (no dependency) ----------
+// ---------- resizable gutters (mouse and keyboard) ----------
 
 function wireGutters(): void {
   makeResizable($("gutter"), $("pane-chart"), 220, 520);
@@ -657,19 +922,21 @@ function wireGutters(): void {
 
 function makeResizable(gutter: HTMLElement, pane: HTMLElement, min: number, max: number): void {
   let startX = 0, startW = 0, dragging = false;
+  const dir = pane.id === "pane-chart" ? 1 : -1;
+  const setWidth = (w: number) => { pane.style.width = `${Math.min(max, Math.max(min, w))}px`; };
   gutter.addEventListener("mousedown", (e) => {
     dragging = true; startX = e.clientX; startW = pane.getBoundingClientRect().width;
     document.body.style.cursor = "col-resize";
   });
   window.addEventListener("mousemove", (e) => {
-    if (!dragging) return;
-    const dir = pane.id === "pane-chart" ? 1 : -1;
-    const w = Math.min(max, Math.max(min, startW + (e.clientX - startX) * dir));
-    pane.style.width = `${w}px`;
+    if (dragging) setWidth(startW + (e.clientX - startX) * dir);
   });
   window.addEventListener("mouseup", () => { dragging = false; document.body.style.cursor = ""; });
-}
-
-function wireDialogs(): void {
-  // cancel dialogs with Escape default behavior — no extra wiring needed
+  gutter.addEventListener("keydown", (e) => {
+    const step = e.key === "ArrowRight" ? 16 : e.key === "ArrowLeft" ? -16 : 0;
+    if (!step) return;
+    e.preventDefault();
+    setWidth(pane.getBoundingClientRect().width + step * dir);
+    renderFileRows();
+  });
 }

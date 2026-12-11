@@ -292,7 +292,8 @@ struct AutoInfo {
 fn auto_get(state: State<'_, AppState>) -> AutoInfo {
     AutoInfo {
         rules: AutoOrganizer::load(&auto_rules_file(&state)),
-        exif_available: exif::exiftool_available(&state.resource_dir),
+        // photo/video metadata is parsed natively, so EXIF is always readable
+        exif_available: true,
     }
 }
 

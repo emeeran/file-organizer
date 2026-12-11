@@ -5,9 +5,11 @@ import type { FileInfo } from "./types";
 // Plain text natively; PDF/DOCX via optional deps with graceful degradation.
 
 const HEAD_BYTES = 64 * 1024;
-const cache = new Map<string, { mtime: number; text: string }>();
+// null text = the file could not be read (encrypted/damaged PDF, missing parser):
+// rules treat that as unknown, never as "does not contain"
+const cache = new Map<string, { mtime: number; text: string | null }>();
 
-async function extractText(f: FileInfo): Promise<string> {
+async function extractText(f: FileInfo): Promise<string | null> {
   if (f.ext === "pdf") {
     try {
       // pdf-parse 2.x: new PDFParse({ data }).getText() -> { text }
@@ -21,7 +23,7 @@ async function extractText(f: FileInfo): Promise<string> {
         await parser.destroy();
       }
     } catch {
-      return "";
+      return null;
     }
   }
   if (f.ext === "docx") {
@@ -30,7 +32,7 @@ async function extractText(f: FileInfo): Promise<string> {
       const out = await (mammoth as unknown as { extractRawText: (p: { path: string }) => Promise<{ value: string }> }).extractRawText({ path: f.path });
       return out.value.slice(0, 256 * 1024);
     } catch {
-      return "";
+      return null;
     }
   }
   // plain text (and unknown formats): bounded head read
@@ -44,17 +46,17 @@ async function extractText(f: FileInfo): Promise<string> {
   }
 }
 
-/** Cached extracted text (content rules need the raw text, not the class). */
-export async function contentText(f: FileInfo): Promise<string> {
+/** Cached extracted text (content rules need the raw text, not the class); null = unreadable. */
+export async function contentText(f: FileInfo): Promise<string | null> {
   try {
     const st = await fs.stat(f.path);
     const hit = cache.get(f.path);
     if (hit && hit.mtime === st.mtimeMs) return hit.text;
-    const text = await extractText(f);
+    const text = await extractText(f).catch(() => null);
     cache.set(f.path, { mtime: st.mtimeMs, text });
     return text;
   } catch {
-    return "";
+    return null;
   }
 }
 
@@ -62,16 +64,14 @@ export async function contentText(f: FileInfo): Promise<string> {
 export async function contentContains(f: FileInfo, needle: string): Promise<boolean> {
   if (!needle) return false;
   const text = await contentText(f);
-  return text.toLowerCase().includes(needle.toLowerCase());
+  return text !== null && text.toLowerCase().includes(needle.toLowerCase());
 }
 
 /** Group files by detected content class (cheap keyword classifier). */
 export async function contentGroup(f: FileInfo): Promise<string> {
   try {
-    const st = await fs.stat(f.path);
-    const hit = cache.get(f.path);
-    const text = hit && hit.mtime === st.mtimeMs ? hit.text : await extractText(f);
-    cache.set(f.path, { mtime: st.mtimeMs, text });
+    const text = await contentText(f);
+    if (text === null) return "Unreadable";
     const t = text.slice(0, HEAD_BYTES).toLowerCase();
     if (/invoice|amount due|total due/.test(t)) return "Invoices";
     if (/resume|curriculum vitae|work experience/.test(t)) return "Resumes";

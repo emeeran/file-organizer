@@ -2,7 +2,7 @@
 // dist/main.js, drives the real window through the real UI and prints what it saw as
 // one JSON line on stdout. tests/e2e.test.ts bundles and spawns it and owns the assertions.
 import { app, BrowserWindow, dialog } from "electron";
-import { promises as fs } from "node:fs";
+import fsSync, { promises as fs } from "node:fs";
 import path from "node:path";
 
 const inbox = process.env.E2E_INBOX!;
@@ -19,6 +19,10 @@ globalThis.fetch = (async () =>
       subjects: [{ name: "Computers" }, { name: "Programming" }],
     },
   }), { status: 200 })) as typeof fetch;
+// online book lookups are opt-in; this run uses the fake catalog above
+fsSync.mkdirSync(app.getPath("userData"), { recursive: true });
+fsSync.writeFileSync(path.join(app.getPath("userData"), "settings.json"), JSON.stringify({ onlineLookup: true }));
+// eslint-disable-next-line @typescript-eslint/no-require-imports -- must load the built app after the stubs above
 require(path.join(process.env.E2E_APP_DIR!, "dist", "main.js"));
 
 // ---- snapshots evaluated in the renderer; each returns null until the UI reached that state ----

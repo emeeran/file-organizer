@@ -96,6 +96,38 @@ describe("history", () => {
     await expect(fs.access(path.join(tmp, "out/2024/03"))).rejects.toThrow();
   });
 
+  it("removes source folders a move emptied, and undo brings them back", async () => {
+    const src = path.join(tmp, "src"), dest = path.join(tmp, "out");
+    const deep = path.join(src, "a/b"), kept = path.join(src, "keep"), pre = path.join(src, "was-empty");
+    await fs.mkdir(deep, { recursive: true });
+    await fs.mkdir(kept);
+    await fs.mkdir(pre); // empty before the run: not ours to delete
+    await fs.writeFile(path.join(deep, "x.txt"), "x");
+    await fs.writeFile(path.join(src, "top.txt"), "t");
+    await fs.writeFile(path.join(kept, "y.txt"), "y");
+    await fs.writeFile(path.join(kept, "stay.dat"), "s");
+    const res = await organize(src, [{ dest, files: [fi(deep, "x.txt"), fi(src, "top.txt"), fi(kept, "y.txt")] }],
+      { move: true, sameName: "suffix", historyDir, removeEmptyDirs: true });
+
+    expect(res.removedDirs).toEqual([deep, path.join(src, "a")]);
+    expect((await fs.readdir(src)).sort()).toEqual(["keep", "was-empty"]); // src itself stays
+
+    const undo = await undoHistoryFile(res.historyFile);
+    expect(undo.failed).toEqual([]);
+    expect(await fs.readFile(path.join(deep, "x.txt"), "utf8")).toBe("x");
+    expect(await fs.readFile(path.join(src, "top.txt"), "utf8")).toBe("t");
+  });
+
+  it("leaves emptied folders alone when the option is off", async () => {
+    const src = path.join(tmp, "src"), sub = path.join(src, "sub");
+    await fs.mkdir(sub, { recursive: true });
+    await fs.writeFile(path.join(sub, "x.txt"), "x");
+    const res = await organize(src, [{ dest: path.join(tmp, "out"), files: [fi(sub, "x.txt")] }],
+      { move: true, sameName: "suffix", historyDir });
+    expect(res.removedDirs).toEqual([]);
+    await fs.access(sub);
+  });
+
   it("lists and clears a run's log under the folder it organized", async () => {
     const src = path.join(tmp, "src");
     await fs.mkdir(src);
@@ -118,12 +150,14 @@ describe("parseHistory", () => {
         "FAILED - /x/c -> /y/c - EACCES: permission denied",
         "SKIPPED - /x/d -> /y/",
         "UNDONE - /y/a -> /x/a",
+        "REMOVED - /x/old dir",
         "DIRS - /y|/z",
       ].join("\n")
     );
     expect(parsed.ops).toHaveLength(5);
     expect(parsed.undone.has("/y/a")).toBe(true);
     expect(parsed.dirs).toEqual(["/y", "/z"]);
+    expect(parsed.removedDirs).toEqual(["/x/old dir"]);
     const failed = parsed.ops.find((o) => o.kind === "FAILED");
     expect(failed?.error).toBe("EACCES: permission denied");
   });

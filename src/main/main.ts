@@ -1,18 +1,17 @@
-import { app, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage } from "electron";
+import { app, BrowserWindow, ipcMain, dialog, Tray, Menu, nativeImage, shell, type IpcMainInvokeEvent } from "electron";
 import path from "node:path";
-import fsSync from "node:fs";
 import { promises as fs } from "node:fs";
 import { scanDir, groupFiles } from "./scan";
-import { organize } from "./organize";
+import { organize, previewPlan } from "./organize";
 import { listHistory, readHistoryFile, undoHistoryFile, deleteHistoryFile, clearHistory } from "./history";
-import { matchRules, type RulesConfig, type RuleCtx } from "./rules";
-import { SettingsStore } from "./settings";
-import { contentContains, contentGroup, contentText } from "./extract";
-import { readExif, photoGroup, audioGroup, exiftoolAvailable } from "./exif";
-import { readTags } from "./tags";
+import { matchRules, normalizeRules, isAbsoluteDest, staticPrefix, type RulesConfig, type RuleCtx } from "./rules";
+import { SettingsStore, normalizeSettings } from "./settings";
+import { contentGroup, contentText } from "./extract";
+import { readExif, photoGroup, audioGroup } from "./exif";
+import { readTags, tagsGroup } from "./tags";
 import { groupEbooks, type BookMode } from "./ebook";
 import { Catalog } from "./catalog";
-import { AutoOrganizer, type AutoRule } from "./auto";
+import { AutoOrganizer, isInside, type AutoRule } from "./auto";
 import { Telemetry } from "./telemetry";
 import type { AppSettings, FileInfo } from "./types";
 
@@ -40,9 +39,10 @@ async function getSettings(): Promise<AppSettings> {
   return cachedSettings;
 }
 async function setSettings(s: AppSettings): Promise<void> {
-  cachedSettings = s;
-  await settingsStore.save(s);
-  applyAutostart(s);
+  const clean = normalizeSettings(s);
+  cachedSettings = clean;
+  await settingsStore.save(clean);
+  applyAutostart(clean);
 }
 
 function applyAutostart(s: AppSettings): void {
@@ -60,7 +60,7 @@ const telemetry = new Telemetry({
 
 async function loadRules(): Promise<RulesConfig> {
   try {
-    return JSON.parse(await fs.readFile(path.join(userDataPath(), "rules.json"), "utf8")) as RulesConfig;
+    return normalizeRules(JSON.parse(await fs.readFile(path.join(userDataPath(), "rules.json"), "utf8")));
   } catch {
     return { version: 1, combine: "or", dirsFromRules: false, rules: [] };
   }
@@ -68,7 +68,9 @@ async function loadRules(): Promise<RulesConfig> {
 
 async function saveRules(cfg: RulesConfig): Promise<void> {
   await fs.mkdir(userDataPath(), { recursive: true });
-  await fs.writeFile(path.join(userDataPath(), "rules.json"), JSON.stringify(cfg, null, 2), "utf8");
+  const file = path.join(userDataPath(), "rules.json");
+  await fs.writeFile(`${file}.tmp`, JSON.stringify(cfg, null, 2), "utf8");
+  await fs.rename(`${file}.tmp`, file);
 }
 
 function ruleCtx(): RuleCtx {
@@ -90,10 +92,121 @@ function ensureAutoOrganizer(): AutoOrganizer {
       storeFile: path.join(userDataPath(), "auto-rules.json"),
       sameName: () => cachedSettings?.sameName ?? "suffix",
       move: () => cachedSettings?.move ?? true,
+      sanitizeNames: () => cachedSettings?.sanitizeNames ?? false,
       ctx: autoCtx,
     });
+    autoOrganizer.onChange = (ev) => {
+      if (main_window && !main_window.isDestroyed()) main_window.webContents.send("auto-event", ev);
+    };
   }
   return autoOrganizer;
+}
+
+/** Start every enabled auto rule; one bad rule (missing folder…) never stops the others. */
+async function startAutoRules(rules: AutoRule[]): Promise<{ id: string; error: string }[]> {
+  const ao = ensureAutoOrganizer();
+  const errors: { id: string; error: string }[] = [];
+  for (const rule of rules.filter((r) => r.on)) {
+    try {
+      await ao.start(rule, autoHistoryFile);
+      await telemetry.record("auto-started");
+    } catch (e) {
+      errors.push({ id: rule.id, error: String((e as Error).message) });
+    }
+  }
+  return errors;
+}
+
+// ---------- IPC input checks: the renderer is not trusted with arbitrary paths ----------
+
+class BadRequest extends Error {}
+const isStr = (v: unknown): v is string => typeof v === "string";
+const absPath = (v: unknown, what: string): string => {
+  if (!isStr(v) || !v || !path.isAbsolute(v) || v.includes("\0")) throw new BadRequest(`${what}: absolute path expected`);
+  return path.resolve(v);
+};
+
+let current: { dir: string; files: FileInfo[]; byPath: Map<string, FileInfo> } | null = null;
+let cancelGen = 0; // bumped by "op:cancel": running loops compare against the value they started with
+
+class Cancelled extends Error {
+  constructor() {
+    super("Cancelled");
+  }
+}
+
+function scanned(): NonNullable<typeof current> {
+  if (!current) throw new BadRequest("no folder scanned yet");
+  return current;
+}
+
+/** Progress reporter that also aborts the running pass once the user pressed Cancel. */
+function cancellable(label: string): (done: number, total: number) => void {
+  const gen = cancelGen;
+  const report = progress(label);
+  return (done, total) => {
+    if (gen !== cancelGen) throw new Cancelled();
+    report(done, total);
+  };
+}
+
+/** Group the current scan by an async key, one file at a time, with progress + cancel. */
+async function groupEach(label: string, keyOf: (f: FileInfo) => Promise<string>): Promise<Record<string, string[]>> {
+  const { files } = scanned();
+  const report = cancellable(label);
+  const out: Record<string, string[]> = {};
+  for (let i = 0; i < files.length; i++) {
+    const key = await keyOf(files[i]).catch(() => "Unreadable");
+    (out[key] ??= []).push(files[i].path);
+    report(i + 1, files.length);
+  }
+  return out;
+}
+
+const paths = (groups: Record<string, FileInfo[]>): Record<string, string[]> =>
+  Object.fromEntries(Object.entries(groups).map(([k, fs]) => [k, fs.map((f) => f.path)]));
+
+/** A history log path from the renderer: must be a run log under our history folder. */
+function historyPath(v: unknown): string {
+  const p = absPath(v, "history file");
+  if (!isInside(p, historyRoot()) || !p.endsWith(".txt")) throw new BadRequest("not a history file");
+  return p;
+}
+
+/** A plan from the renderer: [{ dest, paths }]. Files must come from the current scan;
+ *  destinations must be inside the source folder, or under the fixed part of an
+ *  enabled rule's absolute destination ("/mnt/usb/{year}" → /mnt/usb). */
+async function checkPlan(srcDir: string, plan: unknown): Promise<{ dest: string; files: FileInfo[] }[]> {
+  if (!Array.isArray(plan)) throw new BadRequest("plan: array expected");
+  const roots = (await loadRules()).rules
+    .filter((r) => r.on && isAbsoluteDest(r.dest))
+    .map((r) => staticPrefix(r.dest))
+    .filter((p) => p && path.isAbsolute(p));
+  return plan.map((g) => {
+    const o = (g ?? {}) as Record<string, unknown>;
+    const dest = absPath(o.dest, "destination");
+    if (!isInside(dest, srcDir) && !roots.some((r) => isInside(dest, r))) {
+      throw new BadRequest(`destination outside the folder and not set by a rule: ${dest}`);
+    }
+    if (!Array.isArray(o.paths)) throw new BadRequest("plan: paths expected");
+    const files = o.paths.map((p) => {
+      const f = isStr(p) ? scanned().byPath.get(p) : undefined;
+      if (!f) throw new BadRequest(`not a file from the current scan: ${String(p)}`);
+      return f;
+    });
+    return { dest, files };
+  });
+}
+
+/** ipcMain.handle, but only for our own window's page. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- handlers validate their own arguments
+function handle(channel: string, fn: (e: IpcMainInvokeEvent, ...args: any[]) => unknown): void {
+  ipcMain.handle(channel, (e, ...args) => {
+    if (!main_window || e.sender !== main_window.webContents || !e.senderFrame?.url.startsWith("file://")) {
+      throw new Error("IPC from an unexpected sender");
+    }
+    return fn(e, ...args);
+  });
 }
 
 let autoHistoryFile = "";
@@ -108,15 +221,15 @@ function progress(label: string): (done: number, total: number) => void {
 }
 
 async function registerIpc(): Promise<void> {
-  ipcMain.handle("settings:get", () => getSettings());
-  ipcMain.handle("settings:set", (_e, s: AppSettings) => setSettings(s));
+  handle("settings:get", () => getSettings());
+  handle("settings:set", (_e, s: unknown) => setSettings(normalizeSettings(s)));
 
-  ipcMain.handle("dirs:pick", async () => {
+  handle("dirs:pick", async () => {
     const r = await dialog.showOpenDialog(main_window!, { properties: ["openDirectory"] });
     return r.canceled ? null : r.filePaths[0];
   });
 
-  ipcMain.handle("dirs:quick", () => ({
+  handle("dirs:quick", () => ({
     home: app.getPath("home"),
     desktop: app.getPath("desktop"),
     documents: app.getPath("documents"),
@@ -126,123 +239,120 @@ async function registerIpc(): Promise<void> {
     videos: app.getPath("videos"),
   }));
 
-  ipcMain.handle("scan", (_e, dir: string, recursive: boolean) => {
+  // The last scan lives here: grouping calls and organize plans refer to its files by
+  // path, so big folders don't cross IPC on every regroup and a plan can only name
+  // files that scan really found.
+  handle("scan", async (_e, dir: unknown, recursive: unknown) => {
+    const root = absPath(dir, "folder");
     const report = progress("Scanning");
-    return scanDir(dir, recursive, (found) => report(found, 0)); // the total is unknown while walking
+    const res = await scanDir(root, recursive === true, (found) => report(found, 0)); // total unknown while walking
+    current = { dir: root, files: res.files, byPath: new Map(res.files.map((f) => [f.path, f])) };
+    return res;
   });
 
-  ipcMain.handle("group", (_e, mode: "type" | "ext" | "size" | "date", files: FileInfo[]) =>
-    Object.fromEntries(groupFiles(files, mode))
+  handle("op:cancel", () => {
+    cancelGen++;
+  });
+
+  handle("group", (_e, mode: "type" | "ext" | "size" | "date") =>
+    paths(Object.fromEntries(groupFiles(scanned().files, mode)))
   );
 
-  ipcMain.handle("rules:get", () => loadRules());
-  ipcMain.handle("rules:set", (_e, cfg: RulesConfig) => saveRules(cfg));
+  handle("rules:get", () => loadRules());
+  handle("rules:set", (_e, cfg: unknown) => saveRules(normalizeRules(cfg)));
 
   // rules:match — content rules read cached extracted text (same cache as content:group)
-  ipcMain.handle("rules:match", (_e, files: FileInfo[], cfg: RulesConfig) =>
-    matchRules(files, cfg, ruleCtx(), progress("Checking rules"))
-  );
-
-  ipcMain.handle("content:contains", (_e, f: FileInfo, needle: string) => contentContains(f, needle));
-  ipcMain.handle("content:group", async (_e, files: FileInfo[]) => {
-    const out: Record<string, FileInfo[]> = {};
-    const report = progress("Reading content");
-    for (let i = 0; i < files.length; i++) {
-      const key = await contentGroup(files[i]);
-      (out[key] ??= []).push(files[i]);
-      report(i + 1, files.length);
-    }
-    return out;
+  handle("rules:match", async (_e, cfg: unknown) => {
+    const res = await matchRules(scanned().files, normalizeRules(cfg), ruleCtx(), cancellable("Checking rules"));
+    return { matched: Object.fromEntries(res.matched), unmatched: res.unmatched.map((f) => f.path) };
   });
 
-  ipcMain.handle("exif:photoGroup", async (_e, mode: string, files: FileInfo[]) => {
-    const out: Record<string, FileInfo[]> = {};
-    const report = progress("Reading photo dates");
-    for (let i = 0; i < files.length; i++) {
-      const key = await photoGroup(appRoot, files[i], mode as "year" | "month" | "date" | "country" | "city");
-      (out[key] ??= []).push(files[i]);
-      report(i + 1, files.length);
-    }
-    return out;
-  });
+  handle("content:group", () => groupEach("Reading content", contentGroup));
+  handle("exif:photoGroup", (_e, mode: string) =>
+    groupEach("Reading photo dates", (f) => photoGroup(appRoot, f, mode as "year" | "month" | "date" | "country" | "city")));
+  handle("exif:audioGroup", (_e, mode: string) =>
+    groupEach("Reading audio tags", (f) => audioGroup(appRoot, f, mode as "artist" | "album" | "artist-album")));
+  handle("tags:group", () => groupEach("Reading tags", tagsGroup));
 
-  ipcMain.handle("exif:audioGroup", async (_e, mode: string, files: FileInfo[]) => {
-    const out: Record<string, FileInfo[]> = {};
-    const report = progress("Reading audio tags");
-    for (let i = 0; i < files.length; i++) {
-      const key = await audioGroup(appRoot, files[i], mode as "artist" | "album" | "artist-album");
-      (out[key] ??= []).push(files[i]);
-      report(i + 1, files.length);
-    }
-    return out;
-  });
-
-  ipcMain.handle("tags:group", async (_e, files: FileInfo[]) => {
-    const out: Record<string, FileInfo[]> = {};
-    const report = progress("Reading tags");
-    for (let i = 0; i < files.length; i++) {
-      const tags = await readTags(files[i]);
-      const key = tags.length ? tags.join(", ") : "No tags";
-      (out[key] ??= []).push(files[i]);
-      report(i + 1, files.length);
-    }
-    return out;
-  });
-
-  ipcMain.handle("organize", async (_e, srcDir: string, plan: { dest: string; files: FileInfo[] }[]) => {
+  handle("ebook:group", async (_e, mode: string) => {
     const s = await getSettings();
-    const result = await organize(srcDir, plan, {
+    return paths(await groupEbooks(scanned().files, mode as BookMode, catalog, s.googleBooksKey, cancellable("Reading book details"), s.onlineLookup));
+  });
+
+  handle("organize:preview", async (_e, rawPlan: unknown) => {
+    const { dir } = scanned();
+    const s = await getSettings();
+    return previewPlan(await checkPlan(dir, rawPlan), { move: s.move, sameName: s.sameName, sanitizeNames: s.sanitizeNames });
+  });
+
+  handle("organize", async (_e, rawPlan: unknown) => {
+    const { dir } = scanned();
+    const plan = await checkPlan(dir, rawPlan);
+    const s = await getSettings();
+    const gen = cancelGen;
+    const result = await ensureAutoOrganizer().pause(() => organize(dir, plan, {
       move: s.move,
       sameName: s.sameName,
       historyDir: historyRoot(),
+      removeEmptyDirs: s.removeEmptyDirs,
+      sanitizeNames: s.sanitizeNames,
       onProgress: progress("Organizing"),
-    });
+      shouldStop: () => gen !== cancelGen,
+    }));
     await telemetry.record("organize-run");
     await telemetry.record(result.failed.length ? "organize-failed" : "organize-ok");
     return result;
   });
 
-  ipcMain.handle("ebook:group", async (_e, mode: string, files: FileInfo[]) =>
-    groupEbooks(files, mode as BookMode, catalog, (await getSettings()).googleBooksKey, progress("Reading book details"))
-  );
-
-  ipcMain.handle("history:list", (_e, dirName: string) => listHistory(historyRoot(), dirName));
-  ipcMain.handle("history:read", async (_e, file: string) => {
-    const h = await readHistoryFile(file);
+  handle("history:list", (_e, dir: unknown) => listHistory(historyRoot(), absPath(dir, "folder")));
+  handle("history:read", async (_e, file: unknown) => {
+    const h = await readHistoryFile(historyPath(file));
     return { ...h, undone: [...h.undone] }; // plain JSON for the renderer (it reads undone.length)
   });
-  ipcMain.handle("history:undo", async (_e, file: string) => {
-    const res = await undoHistoryFile(file, progress("Undoing"));
+  handle("history:undo", async (_e, file: unknown) => {
+    const log = historyPath(file);
+    const res = await ensureAutoOrganizer().pause(() => undoHistoryFile(log, progress("Undoing")));
     await telemetry.record("undo-run");
-    await telemetry.record("undo-ok");
+    await telemetry.record(res.failed.length ? "undo-failed" : "undo-ok");
     return res;
   });
-  ipcMain.handle("history:delete", (_e, file: string) => deleteHistoryFile(file));
-  ipcMain.handle("history:clear", (_e, dirName: string) => clearHistory(historyRoot(), dirName));
-
-  ipcMain.handle("auto:get", async () => {
-    const ao = ensureAutoOrganizer();
-    return { rules: await ao.load(), exifAvailable: exiftoolAvailable() };
+  handle("history:delete", (_e, file: unknown) => deleteHistoryFile(historyPath(file)));
+  handle("history:clear", (_e, dir: unknown) => clearHistory(historyRoot(), absPath(dir, "folder")));
+  handle("history:open", async (_e, file: unknown) => {
+    const err = await shell.openPath(historyPath(file)); // FR-9.3: view the log in the default editor
+    if (err) throw new Error(err);
   });
 
-  ipcMain.handle("auto:set", async (_e, rules: AutoRule[]) => {
+  handle("auto:get", async () => {
+    const ao = ensureAutoOrganizer();
+    const rules = await ao.load();
+    // photo/video metadata is parsed natively, so EXIF is always readable
+    return { rules, running: rules.filter((r) => ao.isRunning(r.id)).map((r) => r.id), exifAvailable: true };
+  });
+
+  handle("auto:set", async (_e, raw: unknown) => {
+    if (!Array.isArray(raw)) throw new BadRequest("auto rules: array expected");
+    const rules: AutoRule[] = raw.map((r: Record<string, unknown>, i) => ({
+      id: isStr(r?.id) && r.id ? r.id : `a${Date.now()}-${i}`,
+      src: isStr(r?.src) ? r.src.trim() : "",
+      dest: isStr(r?.dest) ? r.dest.trim() : "",
+      on: r?.on === true,
+      rules: normalizeRules({ version: 1, combine: "or", dirsFromRules: false, rules: r?.rules }).rules,
+    }));
     const ao = ensureAutoOrganizer();
     await ao.save(rules);
     await ao.stopAll();
-    for (const rule of rules.filter((r) => r.on)) {
-      await ao.start(rule, autoHistoryFile);
-      await telemetry.record("auto-started");
-    }
-    return true;
+    const errors = await startAutoRules(rules);
+    return { errors, running: rules.filter((r) => ao.isRunning(r.id)).map((r) => r.id) };
   });
 
-  ipcMain.handle("telemetry:set", async (_e, on: boolean) => {
+  handle("telemetry:set", async (_e, on: unknown) => {
     const s = await getSettings();
-    await setSettings({ ...s, telemetry: on });
+    await setSettings({ ...s, telemetry: on === true });
   });
 
   // the renderer agreed to close (second step of the close handshake, FR-10.3)
-  ipcMain.handle("app:safe-close", () => {
+  handle("app:safe-close", () => {
     forceClose = true;
     main_window?.close();
   });
@@ -319,12 +429,7 @@ async function start(): Promise<void> {
   app.whenReady().then(() => {
     createWindow();
     createTray();
-    void (async () => {
-      const rules = await ensureAutoOrganizer().load();
-      for (const rule of rules.filter((r) => r.on)) {
-        await ensureAutoOrganizer().start(rule, autoHistoryFile);
-      }
-    })();
+    void ensureAutoOrganizer().load().then(startAutoRules).catch(() => undefined);
   });
 }
 

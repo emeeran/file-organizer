@@ -73,7 +73,11 @@ async function zipText(fh: fs.FileHandle, entry: ZipEntry | undefined): Promise<
   const start = 30 + buf.readUInt16LE(26) + buf.readUInt16LE(28);
   if (start + entry.size > buf.length) return null;
   const data = buf.subarray(start, start + entry.size);
-  return (entry.method === 8 ? inflateRawSync(data, { maxOutputLength: MAX_META }) : data).toString("utf8");
+  try {
+    return (entry.method === 8 ? inflateRawSync(data, { maxOutputLength: MAX_META }) : data).toString("utf8");
+  } catch {
+    return null; // inflates past the cap (one huge chapter) or corrupt: skip this entry, keep the rest
+  }
 }
 
 const unescapeXml = (s: string): string =>
@@ -271,7 +275,7 @@ const titleKey = (title: string): string =>
   mainTitle(title).normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase()
     .replace(/^(?:the|an|a)\s+/, "").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
-const resolved = new Map<string, { mtime: number; withKey: boolean; details: BookRecord }>();
+const resolved = new Map<string, { mtime: number; withKey: boolean; online: boolean; details: BookRecord }>();
 
 /** The one detail the chosen grouping needs: asking the catalogs for more would only slow it down. */
 type Need = "subjects" | "authors" | "publisher";
@@ -282,17 +286,20 @@ const satisfies = (details: BookRecord, need: Need): boolean =>
       : !!details.publisher;
 
 /** Everything known about a book: its own metadata, completed from the catalogs. */
-async function resolveBook(f: FileInfo, catalog: Catalog, googleKey: string, need: Need): Promise<BookRecord> {
+async function resolveBook(f: FileInfo, catalog: Catalog, googleKey: string, need: Need, online: boolean): Promise<BookRecord> {
   const hit = resolved.get(f.path);
-  if (hit && hit.mtime === f.mtime && hit.withKey === !!googleKey && satisfies(hit.details, need)) return hit.details;
+  if (hit && hit.mtime === f.mtime && hit.withKey === !!googleKey && hit.online === online && satisfies(hit.details, need)) return hit.details;
   const details: BookRecord = { authors: [], subjects: [] };
   try {
     const book = await readBook(f);
     details.title = book.title;
     details.authors.push(...book.authors);
     details.subjects.push(...book.subjects);
-    // each catalog is asked only while what this grouping needs is still missing
-    const complete = () => satisfies(details, need);
+    // each catalog is asked only while what this grouping needs is still missing.
+    // Online lookups are opt-in (PRI-2), and a PDF is only looked up when it carries an
+    // ISBN: a personal PDF's name or title ("Lease - J. Smith") must never leave the machine.
+    const mayAsk = online && (f.type !== "pdf" || book.isbns.length > 0);
+    const complete = () => !mayAsk || satisfies(details, need);
     const knownTitle = book.title && !book.titleGuessed ? book.title : undefined;
     const take = (records: (BookRecord | null)[]) => {
       // another book with a similar name is of no use: keep title matches, and prefer a matching author
@@ -307,13 +314,13 @@ async function resolveBook(f: FileInfo, catalog: Catalog, googleKey: string, nee
         for (const s of r.subjects) if (!details.subjects.includes(s)) details.subjects.push(s);
       }
     };
-    const isbns = book.isbns.slice(0, 2);
+    const isbns = mayAsk ? book.isbns.slice(0, 2) : [];
     for (const isbn of isbns) {
       take([await catalog.byIsbn(isbn)]);
       if (complete()) break;
     }
     if (!complete() && googleKey && isbns.length) take(await catalog.google(`isbn:${isbns[0]}`, googleKey));
-    if (!complete() && book.title) {
+    if (!complete() && book.title && f.type !== "pdf") {
       const author = firstName(book.authors[0] ?? "");
       const title = mainTitle(book.title);
       take(await catalog.search(title, author || undefined));
@@ -322,7 +329,7 @@ async function resolveBook(f: FileInfo, catalog: Catalog, googleKey: string, nee
       }
     }
   } catch { /* not an ebook, or damaged */}
-  resolved.set(f.path, { mtime: f.mtime, withKey: !!googleKey, details });
+  resolved.set(f.path, { mtime: f.mtime, withKey: !!googleKey, online, details });
   return details;
 }
 
@@ -339,13 +346,13 @@ function publisherName(publisher: string | undefined): string {
 /** Group files by a book detail; everything that is not an ebook or a PDF is listed but never moved. */
 export async function groupEbooks(
   files: FileInfo[], by: BookMode, catalog: Catalog, googleKey: string,
-  onProgress?: (done: number, total: number) => void
+  onProgress?: (done: number, total: number) => void, online = false
 ): Promise<Record<string, FileInfo[]>> {
   const need: Need | null = by === "genre" ? "subjects" : by === "author" ? "authors" : by === "publisher" ? "publisher" : null;
   const keyOf = async (f: FileInfo): Promise<string> => {
     if (f.type !== "ebook" && f.type !== "pdf") return NOT_EBOOK;
     if (!need) return f.ext.toUpperCase() || "no extension";
-    const details = await resolveBook(f, catalog, googleKey, need);
+    const details = await resolveBook(f, catalog, googleKey, need, online);
     if (by === "genre") return classifyGenres(details.subjects) ?? NO_GENRE;
     if (by === "author") return authorName(details.authors[0]);
     return publisherName(details.publisher);

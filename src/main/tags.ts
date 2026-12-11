@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import type { FileInfo } from "./types";
+import { sanitizeSegment } from "./paths";
 
 // Tags via OS extended attributes (PRD FR-5 "Tag").
 // shortcut: Linux reads user.xdg.tags; macOS Finder-tag plists and NTFS ADS are
@@ -17,7 +18,8 @@ export async function readTags(f: FileInfo): Promise<string[]> {
   }
   const tools = probed ?? [];
   if (tools.includes("getfattr")) {
-    const out = await run("getfattr", ["-n", "user.xdg.tags", "--only-values", f.path]);
+    // exits non-zero for every file without the attribute: that just means "no tags"
+    const out = await run("getfattr", ["-n", "user.xdg.tags", "--only-values", f.path]).catch(() => "");
     if (out) return out.split(",").map((s) => s.trim()).filter(Boolean);
   }
   if (tools.includes("xattr") && process.platform === "darwin") {
@@ -41,7 +43,8 @@ function run(cmd: string, args: string[]): Promise<string> {
   });
 }
 
+/** Group key for a file's tags: one sanitized folder name (tags are untrusted metadata). */
 export async function tagsGroup(f: FileInfo): Promise<string> {
-  const tags = await readTags(f);
-  return tags.length ? tags.join(", ") : "No tags";
+  const tags = await readTags(f).catch(() => [] as string[]);
+  return sanitizeSegment(tags.join(", ")) || "No tags";
 }

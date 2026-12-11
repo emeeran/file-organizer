@@ -13,34 +13,39 @@ const api = {
   quickDirs: () => invoke("dirs:quick"),
   pathForFile: (file: File) => webUtils.getPathForFile(file),
 
+  // grouping works on the folder scanned last (main keeps it); results are file paths
   scan: (dir: string, recursive: boolean) => invoke("scan", dir, recursive),
-  group: (mode: string, files: unknown[]) => invoke("group", mode, files),
+  group: (mode: string) => invoke("group", mode),
+  cancel: () => invoke("op:cancel"),
 
   getRules: () => invoke("rules:get"),
   setRules: (cfg: unknown) => invoke("rules:set", cfg),
-  matchRules: (files: unknown[], cfg: unknown) => invoke("rules:match", files, cfg),
+  matchRules: (cfg: unknown) => invoke("rules:match", cfg),
 
-  contentContains: (f: unknown, needle: string) => invoke("content:contains", f, needle),
-  contentGroup: (files: unknown[]) => invoke("content:group", files),
+  contentGroup: () => invoke("content:group"),
+  photoGroup: (mode: string) => invoke("exif:photoGroup", mode),
+  audioGroup: (mode: string) => invoke("exif:audioGroup", mode),
+  tagsGroup: () => invoke("tags:group"),
+  ebookGroup: (mode: string) => invoke("ebook:group", mode),
 
-  photoGroup: (mode: string, files: unknown[]) => invoke("exif:photoGroup", mode, files),
-  audioGroup: (mode: string, files: unknown[]) => invoke("exif:audioGroup", mode, files),
-  tagsGroup: (files: unknown[]) => invoke("tags:group", files),
-  ebookGroup: (mode: string, files: unknown[]) => invoke("ebook:group", mode, files),
+  previewOrganize: (plan: unknown[]) => invoke("organize:preview", plan),
+  organize: (plan: unknown[]) => invoke("organize", plan),
 
-  organize: (srcDir: string, plan: unknown[]) => invoke("organize", srcDir, plan),
-
-  historyList: (dirName: string) => invoke("history:list", dirName),
+  historyList: (dir: string) => invoke("history:list", dir),
   historyRead: (file: string) => invoke("history:read", file),
   historyUndo: (file: string) => invoke("history:undo", file),
   historyDelete: (file: string) => invoke("history:delete", file),
-  historyClear: (dirName: string) => invoke("history:clear", dirName),
+  historyClear: (dir: string) => invoke("history:clear", dir),
+  historyOpen: (file: string) => invoke("history:open", file),
 
   autoGet: () => invoke("auto:get"),
   autoSet: (rules: unknown[]) => invoke("auto:set", rules),
 
   telemetrySet: (on: boolean) => invoke("telemetry:set", on),
 
+  onAutoEvent: (cb: (e: { type: string; ruleId?: string; file?: string; error?: string }) => void) => {
+    ipcRenderer.on("auto-event", (_e, ev) => cb(ev));
+  },
   onClose: (cb: () => void) => {
     ipcRenderer.on("app-close", () => cb());
   },

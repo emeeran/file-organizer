@@ -11,6 +11,7 @@ export const TELEMETRY_EVENTS = [
   "organize-failed",
   "undo-run",
   "undo-ok",
+  "undo-failed",
   "rule-added",
   "auto-started",
 ] as const;

@@ -63,7 +63,7 @@ describe("groupEbooks", () => {
   it("takes the genre from the subjects stored in the file without asking the catalogs", async () => {
     const calls = stubCatalog();
     const book = await write("book.epub", epub(["Fiction", "Fantasy"]));
-    expect(await groupEbooks([book], "genre", catalog(), "")).toEqual({ "Romance & Fantasy": [book] });
+    expect(await groupEbooks([book], "genre", catalog(), "", undefined, true)).toEqual({ "Romance & Fantasy": [book] });
     expect(calls).toEqual([]);
   });
 
@@ -74,7 +74,7 @@ describe("groupEbooks", () => {
       await write("chapter.epub", epub([], {}, "Copyright 2024. ISBN: 978-0-13-235088-4")),
       await write("pages.pdf", pdf("Clean Code", "", "ISBN 978-0-13-235088-4")),
     ];
-    expect(await groupEbooks(books, "genre", catalog(), "")).toEqual({ "Technology & Computing": books });
+    expect(await groupEbooks(books, "genre", catalog(), "", undefined, true)).toEqual({ "Technology & Computing": books });
     // every book was identified by its ISBN; the shared catalog may answer the repeats from memory
     expect(calls.length).toBeGreaterThan(0);
     expect(calls.every((url) => url === `https://openlibrary.org/api/books?bibkeys=ISBN:${ISBN}&format=json&jscmd=data`)).toBe(true);
@@ -85,22 +85,22 @@ describe("groupEbooks", () => {
     stubCatalog();
     const book = await write("book.epub", epub([], { title: "Clean Code: A Handbook of Agile Software Craftsmanship", author: "Martin, Robert C." }));
     // "The Clean Coder" is another book, and the other "Clean Code" is by someone else: neither may contribute
-    expect(await groupEbooks([book], "genre", catalog(), "")).toEqual({ "Technology & Computing": [book] });
-    expect(await groupEbooks([book], "author", catalog(), "")).toEqual({ "Robert C. Martin": [book] });
+    expect(await groupEbooks([book], "genre", catalog(), "", undefined, true)).toEqual({ "Technology & Computing": [book] });
+    expect(await groupEbooks([book], "author", catalog(), "", undefined, true)).toEqual({ "Robert C. Martin": [book] });
   });
 
   it("ignores a catalog record that turns out to be a different book", async () => {
     const calls = stubCatalog({ isbn: { [`ISBN:${ISBN}`]: { title: "Earn2Trade Discount Code BONUS99", subjects: [] } }, search: OPEN_LIBRARY.search });
     const book = await write("book.epub", epub([], { title: "Clean Code", author: "Robert C. Martin", isbn: ISBN }));
-    expect(await groupEbooks([book], "genre", catalog(), "")).toEqual({ "Technology & Computing": [book] });
+    expect(await groupEbooks([book], "genre", catalog(), "", undefined, true)).toEqual({ "Technology & Computing": [book] });
     expect(calls.map((url) => new URL(url).pathname)).toEqual(["/api/books", "/search.json"]); // the ISBN record was not trusted
   });
 
   it("groups by author and publisher once the book is known", async () => {
     stubCatalog();
     const book = await write("clean-code.epub", epub([], { isbn: ISBN }));
-    expect(await groupEbooks([book], "author", catalog(), "")).toEqual({ "Robert C. Martin": [book] });
-    expect(await groupEbooks([book], "publisher", catalog(), "")).toEqual({ "Prentice Hall": [book] }); // ", Inc." dropped
+    expect(await groupEbooks([book], "author", catalog(), "", undefined, true)).toEqual({ "Robert C. Martin": [book] });
+    expect(await groupEbooks([book], "publisher", catalog(), "", undefined, true)).toEqual({ "Prentice Hall": [book] }); // ", Inc." dropped
   });
 
   it("groups by format without asking anyone", async () => {
@@ -108,14 +108,14 @@ describe("groupEbooks", () => {
     const book = await write("book.epub", epub(["Fantasy"]));
     const document = await write("report.pdf", "not really a pdf");
     const notes = await write("notes.txt", "x");
-    expect(await groupEbooks([book, document, notes], "ext", catalog(), "")).toEqual({ EPUB: [book], PDF: [document], [NOT_EBOOK]: [notes] });
+    expect(await groupEbooks([book, document, notes], "ext", catalog(), "", undefined, true)).toEqual({ EPUB: [book], PDF: [document], [NOT_EBOOK]: [notes] });
     expect(calls).toEqual([]);
   });
 
   it("searches by the title and author in the file name when the file says nothing else", async () => {
     const calls = stubCatalog();
     const book = await write("Clean Code - Robert C. Martin.epub", epub());
-    expect(await groupEbooks([book], "genre", catalog(), "")).toEqual({ "Technology & Computing": [book] });
+    expect(await groupEbooks([book], "genre", catalog(), "", undefined, true)).toEqual({ "Technology & Computing": [book] });
     const url = new URL(calls[0]);
     expect(url.origin + url.pathname).toBe("https://openlibrary.org/search.json");
     expect(url.searchParams.get("title")).toBe("Clean Code");
@@ -126,7 +126,7 @@ describe("groupEbooks", () => {
     const calls = stubCatalog();
     const publisher = await write("book.epub", epub([], { title: "Clean Code: A Handbook of Agile Software Craftsmanship", author: "Martin, Robert C." }));
     const downloaded = await write("Agentic AI for Platform Engineering (Unknown) (z-library.sk, 1lib.sk, z-lib.sk).epub", epub());
-    await groupEbooks([publisher, downloaded], "genre", catalog(), "");
+    await groupEbooks([publisher, downloaded], "genre", catalog(), "", undefined, true);
     const asked = Object.fromEntries(calls.map((url) => [new URL(url).searchParams.get("title"), new URL(url).searchParams.get("author")]));
     expect(asked).toEqual({
       "Clean Code": "Robert C. Martin",
@@ -134,21 +134,37 @@ describe("groupEbooks", () => {
     });
   });
 
-  it("reads the title of a PDF and the records of a MOBI", async () => {
+  it("never sends a PDF's title or author online without an ISBN, and reads MOBI records", async () => {
     const calls = stubCatalog();
+    // a PDF's title/author may be personal ("Lease - J. Smith"): no ISBN, no lookup (PRI-2)
     const document = await write("scan.pdf", pdf("Clean Code", "Robert C. Martin"));
     const kindle = await write("novel.azw3", mobi({ 105: "Horror", 100: "Stephen King" }));
-    expect(await groupEbooks([document, kindle], "genre", catalog(), "")).toEqual({ "Technology & Computing": [document], Horror: [kindle] });
-    expect(calls).toHaveLength(1); // only the PDF: the MOBI's own subject already names its genre
-    expect(new URL(calls[0]).searchParams.get("author")).toBe("Robert C. Martin");
+    expect(await groupEbooks([document, kindle], "genre", catalog(), "", undefined, true)).toEqual({ [NO_GENRE]: [document], Horror: [kindle] });
+    expect(calls).toHaveLength(0);
+    expect(await groupEbooks([document], "author", catalog(), "", undefined, true)).toEqual({ "Robert C. Martin": [document] }); // from the PDF itself
+  });
+
+  it("keeps an EPUB's own metadata when one chapter is too big to inflate", async () => {
+    stubCatalog();
+    // no ISBN in the OPF, so chapters are scanned for one; this chapter inflates past the 1 MB cap
+    const book = await write("big.epub", epub(["Fantasy"], { title: "Big Book", author: "A. Writer" }, "x".repeat(2 * 1024 * 1024)));
+    expect(await groupEbooks([book], "author", catalog(), "")).toEqual({ "A. Writer": [book] });
+    expect(await groupEbooks([book], "genre", catalog(), "")).toEqual({ "Romance & Fantasy": [book] });
+  });
+
+  it("makes no network request at all unless online lookups are turned on", async () => {
+    const calls = stubCatalog();
+    const book = await write("clean.epub", epub([], { isbn: "9780306406157", title: "Clean Code" }));
+    expect(await groupEbooks([book], "genre", catalog(), "")).toEqual({ [NO_GENRE]: [book] });
+    expect(calls).toHaveLength(0);
   });
 
   it("falls back to Unknown and No genre when the catalogs do not know the book", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("nope", { status: 500 })));
     const unknown = await write("VRX SRP GST 2.0.epub", epub());
-    expect(await groupEbooks([unknown], "author", catalog(), "")).toEqual({ "Unknown author": [unknown] });
-    expect(await groupEbooks([unknown], "publisher", catalog(), "")).toEqual({ "Unknown publisher": [unknown] });
-    expect(await groupEbooks([unknown], "genre", catalog(), "")).toEqual({ [NO_GENRE]: [unknown] });
+    expect(await groupEbooks([unknown], "author", catalog(), "", undefined, true)).toEqual({ "Unknown author": [unknown] });
+    expect(await groupEbooks([unknown], "publisher", catalog(), "", undefined, true)).toEqual({ "Unknown publisher": [unknown] });
+    expect(await groupEbooks([unknown], "genre", catalog(), "", undefined, true)).toEqual({ [NO_GENRE]: [unknown] });
   });
 
   it("reports how far the lookup has got", async () => {
@@ -164,7 +180,7 @@ describe("groupEbooks", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("nope", { status: 500 })));
     const notes = await write("notes.txt", "x");
     const broken = await write("broken.epub", epub([], { isbn: ISBN }).subarray(0, 40)); // cut off before the directory
-    expect(await groupEbooks([notes, broken], "genre", catalog(), "")).toEqual({ [NOT_EBOOK]: [notes], [NO_GENRE]: [broken] });
+    expect(await groupEbooks([notes, broken], "genre", catalog(), "", undefined, true)).toEqual({ [NOT_EBOOK]: [notes], [NO_GENRE]: [broken] });
   });
 
   it("still finds the metadata behind a long archive comment", async () => {
@@ -172,6 +188,6 @@ describe("groupEbooks", () => {
       "META-INF/container.xml": '<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>',
       "content.opf": '<package xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata><dc:subject>Fiction</dc:subject><dc:subject>Mystery</dc:subject></metadata></package>',
     }, "x".repeat(5000)));
-    expect(await groupEbooks([book], "genre", catalog(), "")).toEqual({ "Mystery & Thrillers": [book] });
+    expect(await groupEbooks([book], "genre", catalog(), "", undefined, true)).toEqual({ "Mystery & Thrillers": [book] });
   });
 });

@@ -1,4 +1,6 @@
 import type { FileInfo } from "./types";
+import { nearestCity } from "./exif";
+import { sanitizeSegment } from "./paths";
 
 // PRD FR-5: full condition matrix. Pure functions — unit-testable without Electron.
 
@@ -25,8 +27,27 @@ export interface RulesConfig {
 
 export const DEFAULT_RULES: RulesConfig = { version: 1, combine: "or", dirsFromRules: false, rules: [] };
 
+const FIELDS = new Set<RuleField>(["name", "type", "ext", "size", "path", "content", "tag", "photo", "audio", "created", "modified", "accessed"]);
+
+/** Rules from disk, an import or the renderer: well-formed or dropped, never trusted as-is. */
+export function normalizeRules(raw: unknown): RulesConfig {
+  const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === "string" ? v : "");
+  const rules: Rule[] = (Array.isArray(o.rules) ? o.rules : [])
+    .filter((r): r is Record<string, unknown> => !!r && typeof r === "object" && FIELDS.has((r as Rule).field))
+    .map((r, i) => ({
+      id: str(r.id) || `r${i}-${Date.now()}`,
+      field: r.field as RuleField,
+      condition: str(r.condition),
+      value: str(r.value),
+      dest: str(r.dest),
+      on: r.on !== false,
+    }));
+  return { version: 1, combine: o.combine === "and" ? "and" : "or", dirsFromRules: o.dirsFromRules === true, rules };
+}
+
 export interface RuleCtx {
-  content?: (f: FileInfo) => Promise<string>;
+  content?: (f: FileInfo) => Promise<string | null>; // null = could not be read (encrypted, damaged…)
   tags?: (f: FileInfo) => Promise<string[]>;
   exif?: (f: FileInfo) => Promise<Record<string, unknown> | null>;
   now?: number; // injectable clock for tests
@@ -83,7 +104,31 @@ export function evalSync(field: RuleField, condition: string, value: string, f: 
   }
 }
 
+// compiled regex rule values; a bad pattern is cached as null (never matches)
+const regexCache = new Map<string, RegExp | null>();
+function compiled(pattern: string): RegExp | null {
+  let re = regexCache.get(pattern);
+  if (re === undefined) {
+    try {
+      re = new RegExp(pattern, "i");
+    } catch {
+      re = null;
+    }
+    if (regexCache.size > 500) regexCache.clear();
+    regexCache.set(pattern, re);
+  }
+  return re;
+}
+
+/** Is a rule's regex value valid? (for the rule editor) */
+export function validRegex(pattern: string): boolean {
+  return compiled(pattern) !== null;
+}
+
 function strCond(condition: string, value: string, hay: string): boolean {
+  // a regex is used verbatim: lowercasing would flip \D/\S/\W/\B, and
+  // splitting on , or | would break {1,3} and alternation (matching is case-insensitive)
+  if (condition === "regex") return compiled(value.trim())?.test(hay) ?? false;
   const needles = splitMulti(value);
   switch (condition) {
     case "contains": return needles.some((n) => hay.includes(n));
@@ -91,12 +136,6 @@ function strCond(condition: string, value: string, hay: string): boolean {
     case "starts": return needles.some((n) => hay.startsWith(n));
     case "ends": return needles.some((n) => hay.endsWith(n));
     case "is": return needles.some((n) => hay === n);
-    case "regex":
-      try {
-        return needles.some((n) => new RegExp(n, "i").test(hay));
-      } catch {
-        return false;
-      }
     default:
       return false;
   }
@@ -133,7 +172,9 @@ export function dateCond(condition: string, value: string, ms: number, now: numb
 async function evalAsync(field: RuleField, condition: string, value: string, f: FileInfo, ctx: RuleCtx): Promise<boolean> {
   switch (field) {
     case "content": {
-      const text = (await ctx.content?.(f)) ?? "";
+      const text = ctx.content ? await ctx.content(f) : null;
+      // unreadable (encrypted PDF, damaged file): neither "contains" nor "does not contain"
+      if (text === null) return false;
       const has = text.toLowerCase().includes(value.toLowerCase());
       return condition === "contains" ? has : condition === "not-contains" ? !has : false;
     }
@@ -183,18 +224,37 @@ export interface MatchResult {
   unmatched: FileInfo[];
 }
 
-/** Sanitize one path segment (illegal chars, length). */
-export function sanitizeSegment(s: string): string {
-  return s
-    .replace(/[/\\:*?"<>|\x00-\x1f]/g, "-")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/^[.\s]+|[.\s]+$/g, "")
-    .slice(0, 80);
+export { sanitizeSegment } from "./paths";
+
+const ROOT = /^(?:[a-zA-Z]:[\\/]|[\\/]{1,2})/; // "C:\", "C:/", "/", "\\server" UNC
+
+/** Is this destination (template or expanded) an absolute path? */
+export function isAbsoluteDest(dest: string): boolean {
+  return ROOT.test(dest.trim());
 }
 
-/** Expand destination template placeholders (FR-5.5, FR-7.2, FR-7.3). */
+/** The fixed leading part of an absolute template, before the first placeholder:
+ *  "/mnt/usb/{year}/x" → "/mnt/usb". Used to check where a rule may send files. */
+export function staticPrefix(tpl: string): string {
+  const t = tpl.trim();
+  const root = ROOT.exec(t)?.[0] ?? "";
+  const fixed: string[] = [];
+  for (const part of t.slice(root.length).split(/[\\/]+/)) {
+    if (!part || part.includes("{")) break;
+    fixed.push(sanitizeSegment(part));
+  }
+  return root.replace(/\\/g, "/") + fixed.filter(Boolean).join("/");
+}
+
+/** Expand destination template placeholders (FR-5.5, FR-7.2, FR-7.3).
+ *  An absolute template keeps its root ("/", "C:/", "//server/") so it stays absolute. */
 export function expandTemplate(tpl: string, f: FileInfo, exif?: Record<string, unknown> | null): string {
+  const trimmed = tpl.trim();
+  const root = (ROOT.exec(trimmed)?.[0] ?? "").replace(/\\/g, "/");
+  return root + expandRelative(trimmed.slice(root.length), f, exif);
+}
+
+function expandRelative(tpl: string, f: FileInfo, exif?: Record<string, unknown> | null): string {
   const d = new Date(f.mtime);
   const y = String(d.getUTCFullYear());
   const mo = String(d.getUTCMonth() + 1).padStart(2, "0");
@@ -203,9 +263,12 @@ export function expandTemplate(tpl: string, f: FileInfo, exif?: Record<string, u
   const takenDate = taken ? taken.slice(0, 10).replace(/:/g, "-") : "";
   const takenY = takenDate.slice(0, 4);
   const takenMo = takenDate.slice(5, 7);
+  const takenDay = takenDate.slice(8, 10);
+  const lat = exif?.["GPSLatitude"], lon = exif?.["GPSLongitude"];
+  const place = typeof lat === "number" && typeof lon === "number" ? nearestCity(lat, lon) : null;
   const seg = (s: string) => sanitizeSegment(s);
   return tpl
-    .split("/")
+    .split(/[\\/]+/)
     .map((part) =>
       seg(
         part
@@ -213,13 +276,13 @@ export function expandTemplate(tpl: string, f: FileInfo, exif?: Record<string, u
           .replace(/\{ext\}/gi, f.ext || "no-ext")
           .replace(/\{year\}/gi, takenY || y)
           .replace(/\{month\}/gi, takenMo || mo)
-          .replace(/\{day\}/gi, day)
+          .replace(/\{day\}/gi, takenDay || day)
           .replace(/\{date\}/gi, takenDate || `${y}-${mo}-${day}`)
           .replace(/\{name\}/gi, f.name)
           .replace(/\{artist\}/gi, String(exif?.["Artist"] ?? "unknown-artist"))
           .replace(/\{album\}/gi, String(exif?.["Album"] ?? "unknown-album"))
-          .replace(/\{country\}/gi, String(exif?.["__country"] ?? "unknown-country"))
-          .replace(/\{city\}/gi, String(exif?.["__city"] ?? "unknown-city"))
+          .replace(/\{country\}/gi, place?.country ?? "unknown-country")
+          .replace(/\{city\}/gi, place?.city ?? "unknown-city")
           .replace(/\{size\}/gi, f.size < 1024 * 1024 ? "small" : f.size < 100 * 1024 * 1024 ? "medium" : "large")
       )
     )
@@ -236,6 +299,7 @@ export async function matchRules(
   const matched = new Map<string, { ruleId: string; dest: string }>();
   const unmatched: FileInfo[] = [];
   const active = config.rules.filter((r) => r.on);
+  const andOrder = [...active].sort((a, b) => Number(ASYNC_FIELDS.has(a.field)) - Number(ASYNC_FIELDS.has(b.field)));
 
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
@@ -255,8 +319,16 @@ export async function matchRules(
         matched.set(f.path, { ruleId: hit.id, dest });
       } else unmatched.push(f);
     } else {
-      const results = await Promise.all(active.map((r) => evalRule(r, f, ctx)));
-      if (results.every(Boolean)) {
+      // cheap name/size/date checks first, and stop at the first miss: content
+      // extraction and metadata reads only run when still needed
+      let all = true;
+      for (const r of andOrder) {
+        if (!(await evalRule(r, f, ctx))) {
+          all = false;
+          break;
+        }
+      }
+      if (all) {
         const dest = config.dirsFromRules
           ? active.map((r) => sanitizeSegment(r.value.split(/[,|]/)[0] ?? "")).filter(Boolean).join("/")
           : expandTemplate(active[0].dest, f, ctx.exif ? await ctx.exif(f).catch(() => null) : null);

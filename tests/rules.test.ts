@@ -149,6 +149,14 @@ describe("templates", () => {
     const f = file({ name: "song", ext: "mp3" });
     expect(expandTemplate("{artist}/{album}", f, { Artist: "A B", Album: "C D" })).toBe("A B/C D");
   });
+  it("takes every date part and the place from EXIF", () => {
+    const f = file({ name: "img", ext: "jpg", mtime: Date.UTC(2021, 6, 4) });
+    const exif = { DateTimeOriginal: "2019:12:31 23:59:59", GPSLatitude: 48.86, GPSLongitude: 2.35 };
+    expect(expandTemplate("{year}/{month}/{day}", f, exif)).toBe("2019/12/31");
+    expect(expandTemplate("{country}/{city}", f, exif)).toBe("France/Paris");
+    expect(expandTemplate("{year}/{month}/{day}", f)).toBe("2021/07/04");
+    expect(expandTemplate("{country}/{city}", f)).toBe("unknown-country/unknown-city");
+  });
   it("sanitizes every segment", () => {
     const f = file({ name: "weird:name", mtime: Date.UTC(2024, 0, 1) });
     expect(expandTemplate("{name}", f)).toBe("weird-name");
