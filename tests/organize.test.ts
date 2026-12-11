@@ -73,7 +73,7 @@ describe("organize", () => {
     expect(res.organized).toBe(2325);
     expect(res.failed).toHaveLength(0);
     expect(await fs.readdir(src)).toHaveLength(0);
-  });
+  }, 30_000); // ~7000 file ops: well over the 5 s default on macOS/Windows CI runners
 
   it("reports progress for every file, skipped ones included", async () => {
     await setup();
